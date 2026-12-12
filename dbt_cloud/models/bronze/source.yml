@@ -1,0 +1,19 @@
+version: 2
+
+sources:
+  - name: bronze
+    schema: bronze
+    database: airbnb_dw
+    description: "Raw data loaded from GCS into Cloud SQL via Airflow"
+
+    tables:
+      - name: airbnb_listings_raw
+        description: "Raw Airbnb listings data (monthly files)"
+      - name: census_g01_raw
+        description: "Census G01 demographic data by LGA"
+      - name: census_g02_raw
+        description: "Census G02 economic data by LGA"
+      - name: nsw_lga_code_raw
+        description: "Mapping of LGA codes to LGA names"
+      - name: nsw_lga_suburb_raw
+        description: "Mapping of LGAs to suburbs"

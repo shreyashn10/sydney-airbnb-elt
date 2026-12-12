@@ -1,0 +1,45 @@
+version: 2
+
+models:
+  - name: nsw_lga_code_clean
+    description: "Cleaned LGA code lookup table with numeric key and normalized name"
+    columns:
+      - name: lga_code_2016
+        description: "Numeric identifier for each Local Government Area"
+        tests:
+          - not_null
+          - unique
+      - name: lga_name_norm
+        description: "Normalized LGA name used for joining with suburb data"
+        tests:
+          - not_null
+
+  - name: nsw_lga_suburb_clean
+    description: "Cleaned mapping of suburbs to LGAs, standardized names for joining"
+    columns:
+      - name: suburb_name
+        description: "Standardized suburb name"
+        tests:
+          - not_null
+      - name: lga_name_norm
+        description: "Normalized LGA name for joining"
+        tests:
+          - not_null
+          # each suburb's normalized LGA exists in the code table
+          - relationships:
+              to: ref('nsw_lga_code_clean')
+              field: lga_name_norm
+
+  - name: lga_suburb_bridge
+    description: "Bridge table joining numeric LGA codes to their suburbs"
+    tests:
+      # no duplicate (LGA–suburb) pairs
+      - unique:
+          column_name: "lga_code_2016 || '-' || suburb_name"
+    columns:
+      - name: lga_code_2016
+        tests:
+          - not_null
+      - name: suburb_name
+        tests:
+          - not_null
