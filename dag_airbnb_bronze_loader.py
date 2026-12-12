@@ -3,14 +3,16 @@
 # Tasks: load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, load_airbnb_dynamic
 
 from __future__ import annotations
-from datetime import datetime
+from datetime import date, datetime
+from contextlib import closing
+from pathlib import Path
 from tempfile import NamedTemporaryFile
-import csv  # <-- added
+import csv
 
 from airflow import DAG
 from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
-from airflow.utils.trigger_rule import TriggerRule
+
 
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
@@ -120,6 +122,78 @@ def _copy_first_two_cols_cleaned(pg: PostgresHook, bucket: str, object_path: str
 def _table_has_rows(pg: PostgresHook, table: str) -> bool:
     return bool(pg.get_first(f"select exists (select 1 from {table} limit 1)")[0])
 
+FIRST_MONTH = date(2020, 5, 1)
+
+
+def _check_sequence(month, loaded):
+    """Allow replays and gap repairs, but never skip an earlier missing month."""
+    expected = FIRST_MONTH
+    while expected in loaded:
+        expected = date(expected.year + int(expected.month == 12), expected.month % 12 + 1, 1)
+    if month < FIRST_MONTH or month > expected:
+        raise ValueError(f"Load {expected:%m_%Y} next or correct an earlier loaded month")
+
+
+def _publish_month(cur, month, replace_month):
+    # Both staging and publication use the same transaction and connection.
+    cur.execute("""
+        select count(*), count(*) filter (
+            where scraped_date::date >= %s and scraped_date::date < %s + interval '1 month'
+              and listing_id is not null
+        ), count(*) filter (where host_name is not null and host_since is not null)
+        from incoming
+    """, (month, month))
+    total, valid, eligible = cur.fetchone()
+    if not total or valid != total or not eligible:
+        raise ValueError("Empty, unusable or wrong-month listing file")
+
+    cur.execute("lock table bronze.airbnb_listings_raw in share row exclusive mode")
+    cur.execute("select distinct date_trunc('month', scraped_date::date)::date from bronze.airbnb_listings_raw")
+    loaded = {row[0] for row in cur.fetchall()}
+    _check_sequence(month, loaded)
+    period = "scraped_date::date >= %s and scraped_date::date < %s + interval '1 month'"
+    cols = ", ".join(COLS_LISTINGS)
+    if month in loaded:
+        # Compare multisets so reordered files are no-ops and duplicates remain visible.
+        cur.execute(f"""
+            with existing as (select {cols} from {TBL_LISTINGS} where {period})
+            select exists (
+                (select {cols} from incoming except all select * from existing)
+                union all
+                (select * from existing except all select {cols} from incoming)
+            )
+        """, (month, month))
+        if not cur.fetchone()[0]:
+            print(f"Already loaded {month}, skipping identical file")
+            return
+        if not replace_month:
+            raise ValueError("Changed month requires replace_month=true and a complete replacement file")
+        cur.execute(f"delete from {TBL_LISTINGS} where {period}", (month, month))
+    cur.execute(f"insert into {TBL_LISTINGS} ({cols}) select {cols} from incoming")
+    if cur.rowcount != total:
+        raise RuntimeError("Listing row count mismatch")
+
+
+def _load_month(pg, csv_path, month, replace_month):
+    with closing(pg.get_conn()) as conn:
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur, open(csv_path, "rb") as stream:
+                cur.execute("create temporary table incoming (like bronze.airbnb_listings_raw) on commit drop")
+                sql = f"copy incoming ({', '.join(COLS_LISTINGS)}) from stdin with (format csv, header true)"
+                if hasattr(cur, "copy_expert"):
+                    cur.copy_expert(sql, stream)
+                else:
+                    with cur.copy(sql) as copy:
+                        while chunk := stream.read(65536):
+                            copy.write(chunk)
+                _publish_month(cur, month, replace_month)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
 # ---------- DAG ----------
 
 with DAG(
@@ -128,13 +202,15 @@ with DAG(
     start_date=datetime(2024, 1, 1),
     schedule_interval=None,
     catchup=False,
+    max_active_runs=1,
     default_args=DEFAULT_ARGS,
     params={
+        "replace_month": Param(default=False, type="boolean"),
         "listings_file": Param(
             default="05_2020.csv",
             type="string",
             description="CSV in gs://.../data/raw/listings/ (e.g. 05_2020.csv)",
-            pattern=r"^\d{2}_\d{4}\.csv$",
+            pattern=r"^(0[1-9]|1[0-2])_\d{4}\.csv$",
         ),
     },
     render_template_as_native_obj=True,
@@ -209,8 +285,11 @@ with DAG(
         object_path = f"{LISTINGS_PREFIX}/{lf}"
         pg = PostgresHook(POSTGRES_CONN_ID)
         csv_path = _download_from_gcs_to_temp(GCS_BUCKET, object_path, GCP_CONN_ID)
-        # Append (no truncate)
-        _copy_csv_into_table(pg, csv_path, TBL_LISTINGS, COLS_LISTINGS)
+        try:
+            month = datetime.strptime(lf, "%m_%Y.csv").date()
+            _load_month(pg, csv_path, month, context["params"]["replace_month"])
+        finally:
+            Path(csv_path).unlink(missing_ok=True)
     load_airbnb_dynamic = PythonOperator(task_id="load_airbnb_dynamic", python_callable=_load_airbnb_dynamic)
 
     # --------------- Simple end-of-run counts ---------------
@@ -226,13 +305,13 @@ with DAG(
         ]:
             cnt = pg.get_first(sql)[0]
             print(f"[ROWCOUNT] {label}: {cnt}")
+            if not cnt:
+                raise ValueError(f"Empty Bronze table: {label}")
     rowcount_logs = PythonOperator(
         task_id="rowcount_logs",
         python_callable=_rowcount_logs,
-        trigger_rule=TriggerRule.ALL_DONE,
+        trigger_rule="all_success",
     )
 
-    # No hard dependencies between the five loaders; you can run any/all.
-    [load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, validate_conf]
     validate_conf >> load_airbnb_dynamic
     [load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, load_airbnb_dynamic] >> rowcount_logs

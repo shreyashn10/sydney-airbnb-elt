@@ -1,68 +1,46 @@
 {{ config(
   materialized='incremental',
   schema='silver',
-  unique_key=['listing_id','scraped_date'],
-  incremental_strategy='merge',
-  on_schema_change='sync_all_columns'
+  unique_key='scraped_month',
+  incremental_strategy='delete+insert',
+  on_schema_change='fail'
 ) }}
 
--- 0) Bring in all bronze rows with a derived scraped_month
+-- Month is the replacement partition. Observation identity remains listing + date.
 with bronze_all as (
-  select
-    *,
-    date_trunc('month', to_date(scraped_date, 'YYYY-MM-DD')) as scraped_month
+  select *, date_trunc('month', scraped_date::date)::date as scraped_month
   from {{ source('bronze', 'airbnb_listings_raw') }}
-  where host_name is not null
-    and host_since is not null
+  where host_name is not null and host_since is not null
 ),
-
--- 1) Which months are already present in Silver?
-silver_months as (
+batches as (
+  select scraped_month, max(ingested_at) as batch_ts,
+         count(distinct (listing_id::bigint, scraped_date::date)) as expected_rows
+  from bronze_all
+  group by scraped_month
+),
+{% if is_incremental() %}
+processed as (
+  select scraped_month, max(batch_ts) as batch_ts, count(*) as actual_rows
+  from {{ this }} group by scraped_month
+),
+{% endif %}
+pending as (
+  select b.scraped_month, b.batch_ts
+  from batches b
   {% if is_incremental() %}
-    select distinct date_trunc('month', scraped_date) as scraped_month
-    from {{ this }}
-  {% else %}
-    -- On the very first run, Silver is empty
-    select null::date as scraped_month limit 0
+  left join processed p using (scraped_month)
+  where p.scraped_month is null or p.batch_ts is distinct from b.batch_ts
+     or p.actual_rows <> b.expected_rows
+  order by b.scraped_month
+  limit 1
   {% endif %}
 ),
-
--- 2) Count rows per month in Bronze
-bronze_month_counts as (
-  select scraped_month, count(*) as n
-  from bronze_all
-  group by 1
-),
-
--- 3) Months pending = Bronze months not yet in Silver
-pending_months as (
-  select b.scraped_month, b.n
-  from bronze_month_counts b
-  left join silver_months s
-    on s.scraped_month = b.scraped_month
-  where s.scraped_month is null
-),
-
--- 4) Choose the winner:
---    If there are pending months, pick the one with the highest count (tie → latest).
---    If no pending months, yield no winner -> model becomes a no-op (no new rows).
-winner_month as (
-  select scraped_month
-  from pending_months
-  order by n desc, scraped_month desc
-  limit 1
-),
-
--- 5) Keep only rows for the winner month
 filtered as (
-  select *
-  from bronze_all
-  where scraped_month = (select scraped_month from winner_month)
+  select b.*, p.batch_ts from bronze_all b join pending p using (scraped_month)
 ),
-
--- 6) Your existing typing/cleaning on the filtered dataset
 typed as (
   select
+      scraped_month, batch_ts,
       listing_id::bigint                               as listing_id,
       scrape_id::bigint                                as scrape_id,
       to_date(scraped_date, 'YYYY-MM-DD')              as scraped_date,
@@ -113,12 +91,14 @@ ranked as (
         (listing_neighbourhood is null),
         (accommodates is null),
         (price is null),
-        listing_id asc
+        scrape_id desc nulls last,
+        to_jsonb(t)::text
     ) as rn
   from typed t
 )
 
 select
+  scraped_month, batch_ts,
   listing_id,
   scrape_id,
   scraped_date,

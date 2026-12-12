@@ -15,6 +15,7 @@ def render(sql):
     sql = re.sub(r"::(?:numeric\(\d+,\d+\)|date|timestamp|int)", "", sql)
     # Median is outside the scope of these join checks.
     sql = sql.replace("percentile_cont(0.5) within group (order by price)", "avg(price)")
+    sql = sql.replace("month_start - interval '1 month'", "date(month_start, '-1 month')")
     return sql.replace("gold.", "").replace(
         "MAX(month_start) - INTERVAL '11 months'", "date(MAX(month_start), '-11 months')"
     )
@@ -60,6 +61,33 @@ class History(unittest.TestCase):
 
     def rows(self, query):
         return self.db.execute(render(query)).fetchall()
+
+    def test_host_change_and_rates(self):
+        self.db.executescript("""
+        insert into listing_observations
+          select listing_id, 7, property_type, room_type, accommodates,
+                 listing_neighbourhood, price, has_availability, availability_30,
+                 review_scores_rating, '2020-06-25'
+          from listing_observations where listing_id=10 and scraped_date='2020-06-20';
+        """)
+        for name in ("dim_listing", "fact_listings_monthly", "listing_month_with_host"):
+            self.db.execute("drop table " + name)
+            self.db.execute("create table " + name + " as " + render(next(DBT.rglob(name+'.sql')).read_text()))
+        self.assertEqual(self.rows("select host_id from fact_listings_monthly where listing_id=10 and month_start='2020-06-01'"), [(7,)])
+        self.db.execute("update listing_month_with_host set has_availability=0 where listing_id=30")
+        self.db.execute("update listing_month_with_host set host_is_superhost=1 where month_start='2020-05-01'")
+        query = render(next(DBT.rglob('dm_listing_neighbourhood.sql')).read_text())
+        self.assertEqual(self.rows("select distinct_hosts, superhost_rate_pct, pct_change_active_listings, pct_change_inactive_listings from (" + query + ") x where listing_neighbourhood='one' order by month_start"),
+                         [(1, 100, None, None), (1, 0, -100, None)])
+        self.db.execute("update listing_month_with_host set month_start='2020-08-01' where listing_id=30")
+        self.assertEqual(self.rows("select pct_change_active_listings from (" + query + ") x where month_start='2020-08-01'"), [(None,)])
+
+    def test_property_lga(self):
+        # The host lives in OTHER, but listing 11 contributes to REGION.
+        self.db.execute("update fact_listings_monthly set price=500 where listing_id=11")
+        sql = self.queries[1].split(",\nranked as (")[0].split(",\nranked AS (")[0]
+        self.assertEqual(self.rows(sql.replace("::numeric", "") + " select * from lga_rev_12m order by 1"),
+                         [(1, 166.67), (2, 200)])
 
     def test_versions(self):
         self.assertEqual(self.rows("""

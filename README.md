@@ -28,15 +28,15 @@ flowchart TD
     I --> K
 ```
 
-The [Airflow DAG](dag_airbnb_bronze_loader.py) downloads CSV files to temporary storage and uses PostgreSQL COPY. Four reference loaders skip populated tables. The suburb loader trims the first two columns and discards incomplete pairs. The listings loader appends each submitted file. Airflow logs Bronze counts even if an upstream task fails, so check each task before starting dbt.
+The [Airflow DAG](dag_airbnb_bronze_loader.py) downloads CSV files to temporary storage and uses PostgreSQL COPY. Four reference loaders skip populated tables. The suburb loader trims the first two columns and discards incomplete pairs. The listings loader stages a complete month and publishes it in one transaction. The terminal count check requires all loaders to succeed and fails on empty Bronze tables.
 
 | Layer | What it produces |
 | --- | --- |
 | [Bronze](dbt_cloud/models/bronze/source.yml) | Five source declarations for tables created by [part_1.sql](part_1.sql) |
-| [Silver](dbt_cloud/models/silver) | Six models that type and deduplicate listings, select Census fields, normalise geographic names and link suburbs to local government areas (LGAs) |
+| [Silver](dbt_cloud/models/silver) | Eight models that type and deduplicate listings, select Census fields, normalise geographic names and link suburbs to local government areas (LGAs) |
 | [Snapshots](dbt_cloud/snapshots) | Timestamp-based Type 2 history for hosts and listings using scrape dates |
-| [Gold](dbt_cloud/models/gold) | Four dimensions, two Census references and a fact table with one row per listing, host and month |
-| [Data marts](dbt_cloud/models/gold/mart) | Three monthly views covering listing activity and prices, property mix and superhost rates, and revenue by host location |
+| [Gold](dbt_cloud/models/gold) | Four dimensions, two Census references and a fact table with one row per listing and month, using the latest observed host |
+| [Data marts](dbt_cloud/models/gold/mart) | Three monthly views covering listing activity, distinct hosts, superhost rate, monthly active and inactive changes, prices, property mix and superhost rates, and revenue by host location |
 
 ### Historical and geographic joins
 
@@ -44,9 +44,9 @@ Silver retains one listing observation per listing and scrape date. Host observa
 
 The [monthly fact](dbt_cloud/models/gold/fact_listings_monthly.sql) keeps the latest observation per listing and calendar month and resolves both version keys on its actual scrape date. Use `listing_sk` and `host_sk` for dimension joins. Filter on `valid_to is null` for current-only lookups. The [host helper](dbt_cloud/models/gold/helpers/listing_month_with_host.sql) replaces `scd_link_host_month` and preserves the listing-month grain.
 
-The [geographic lookup](dbt_cloud/models/gold/geo_lookup.sql) combines LGA names, normalised LGA aliases and suburb names. A name maps to a code only if all candidates agree. Check `host_geo_status` and `listing_geo_status` for ambiguous or unmapped observations. The host mart retains these under Unknown. Question A excludes Unknown, B requires resolved complete pairs, D requires every observation to resolve and E requires one consistent resolved LGA across the period. These exclusions change the eligible population.
+The [geographic lookup](dbt_cloud/models/gold/geo_lookup.sql) combines LGA names, normalised LGA aliases and suburb names. A name maps to a code only if all candidates agree. Check `host_geo_status` and `listing_geo_status` for ambiguous or unmapped observations. The host mart retains these under Unknown. Question A ranks resolved property LGAs by the mean of monthly active-listing revenue averages, B requires resolved complete pairs, D requires every observation to resolve and E requires one consistent resolved LGA across the period. These exclusions change the eligible population.
 
-**Migration.** Build in an isolated database first. Preserve old snapshots for comparison and start clean snapshot targets if prior versions overlap. Rebuild the downstream dimensions, facts and marts together using complete Silver history. Retire the old helper view after checking external dependencies. Do not use a blanket full refresh to restore Silver. Compare counts, unresolved shares and revenue before adopting the new results.
+**Migration.** Build in an isolated database first. Preserve old snapshots for comparison and start clean snapshot targets if prior versions overlap. Rebuild the downstream dimensions, facts and marts together using complete Silver history. Retire the old helper view after checking external dependencies. When upgrading the old Silver schema, first verify that Bronze contains the required months and run `dbt build --full-refresh` in the isolated environment to introduce scraped_month and batch_ts. This rebuilds derived history from retained observations. It does not replay historical dbt audit snapshots. Compare counts, unresolved shares and revenue before adopting the new results.
 
 ## Findings
 
@@ -60,11 +60,11 @@ These figures predate the history and geography fixes and come from the original
 | D · How geographically concentrated were multi-listing hosts? | Of 3,747 hosts with mapped listings, 3,081 (82.23%) appeared in one LGA and 666 (17.77%) in multiple LGAs. |
 | E · Could one listing cover the local median mortgage? | Estimated annual gross revenue reached the benchmark for 173 of 335 hosts in Mosman (51.64%), 26 of 53 in Hunters Hill (49.06%) and 1,884 of 4,030 in Waverley (46.75%). |
 
-**Reading the estimates.** Active listings have `has_availability = true`. The queries estimate occupied nights as `max(0, 30 − coalesce(availability_30, 0))` and multiply by nightly price. Blocked dates can look like bookings, and missing availability implies 30 occupied nights. The mortgage benchmark is 12 times the 2016 median monthly repayment. Expenses and individual loan terms are outside the analysis. Question A groups by host location, which can differ from the property's location.
+**Reading the estimates.** Active listings have `has_availability = true`. The queries estimate occupied nights as `max(0, 30 − coalesce(availability_30, 0))` and multiply by nightly price. Blocked dates can look like bookings, and missing availability implies 30 occupied nights. The mortgage benchmark is 12 times the 2016 median monthly repayment. Expenses and individual loan terms are outside the analysis. The original Question A figures used host residence. The revised query groups by property LGA. Rerun it before quoting property rankings.
 
 ## Run the project
 
-1. Prepare an empty PostgreSQL database named `airbnb_dw` with MERGE support and a compatible dbt PostgreSQL adapter. Run [part_1.sql](part_1.sql) once. **It drops and recreates the five Bronze tables.**
+1. Prepare an empty PostgreSQL database named `airbnb_dw` with a compatible dbt PostgreSQL adapter. Run [part_1.sql](part_1.sql) once. **It drops and recreates the five Bronze tables.**
 2. Supply the following files in a Google Cloud Storage bucket. The counts are checkpoints from the report's initial load.
 
 | Object path | Initial rows |
@@ -83,7 +83,7 @@ These figures predate the history and geography fixes and come from the original
 ## Validation
 
 ```sql
-SELECT month_start, COUNT(*) AS listing_host_rows,
+SELECT month_start, COUNT(*) AS listing_month_rows,
        COUNT(DISTINCT listing_id) AS listings
 FROM gold.fact_listings_monthly
 GROUP BY month_start
@@ -94,9 +94,11 @@ Expect 12 rows spanning May 2020 to April 2021. The [mapping tests](dbt_cloud/mo
 
 ### Limits to check before reusing the pipeline
 
-- **Replay and backfill.** Bronze accepts duplicate uploads. [Silver](dbt_cloud/models/silver/airbnb_listings_clean.sql) processes one unseen month per build, choosing the largest eligible row count and breaking ties by latest month. A single full refresh cannot rebuild all months. Corrections to processed months need separate handling.
+- **Sequence.** Start with May 2020. The DAG accepts the earliest missing month or a replay of a preceding month. Every scrape date must fall within the filename month. A mixed-month extract fails validation and needs investigation. Runs are serialised and the publication transaction locks the listings table against concurrent writes.
+- **Replay and correction.** Identical CSV rows in any order are a no-op. For a changed file, verify that it contains the entire intended month and retain the previous source object for recovery. Trigger with `{"listings_file":"06_2020.csv","replace_month":true}` to replace June atomically. Omitted rows will be removed. Run dbt after publication. Avoid editing Bronze in place because correction detection uses its ingestion timestamps.
+- **Rebuild.** [Silver](dbt_cloud/models/silver/airbnb_listings_clean.sql) replaces the earliest pending month per incremental build using delete+insert. A changed batch timestamp or observation count triggers reprocessing. Repeat builds for a backlog. Initial builds and full refreshes include every available eligible month. Snapshot audit history cannot reconstruct same-date corrections, so reporting dimensions derive from Silver.
 - **Mapping coverage.** Review unresolved shares by month and confirm the source meaning of each neighbourhood field before interpreting rankings. Equal names alone cannot prove a geographic match.
 
 ### Regression checks
 
-Run `python3 tests/test_history.py` from the repository root for synthetic SQLite checks using adapted model SQL. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not exercise the dbt snapshot engine.
+Run `python3 -m unittest discover -s tests -v` from the repository root for synthetic SQLite checks using adapted model SQL and mocked ingestion checks. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not execute Airflow, native PostgreSQL COPY, dbt materialisations or the snapshot engine.

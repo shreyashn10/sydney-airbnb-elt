@@ -2,40 +2,45 @@
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 --4.a.
+-- Rank property locations, independently of the host's residence.
 WITH last_12 AS (
   SELECT (MAX(month_start) - INTERVAL '11 months')::date AS min_month
-  FROM gold.dm_host_neighbourhood
+  FROM gold.fact_listings_monthly
+),
+property_month AS (
+  SELECT dl.listing_lga_code AS lga_code_2016, f.month_start,
+         AVG(GREATEST(0, 30 - COALESCE(f.availability_30, 0)) * f.price) AS monthly_avg
+  FROM gold.fact_listings_monthly f
+  JOIN gold.dim_listing dl ON dl.listing_sk = f.listing_sk
+  JOIN last_12 w ON f.month_start >= w.min_month
+  WHERE dl.listing_lga_code IS NOT NULL AND f.has_availability IS TRUE
+    AND f.price IS NOT NULL
+  GROUP BY dl.listing_lga_code, f.month_start
 ),
 lga_rev_12m AS (
-  SELECT
-    d.host_neighbourhood_lga AS lga_name,
-    ROUND(AVG(d.avg_est_revenue_per_active_listing)::numeric, 2) AS avg_rev_12m
-  FROM gold.dm_host_neighbourhood d
-  JOIN last_12 w
-    ON d.month_start >= w.min_month
-  WHERE d.host_neighbourhood_lga <> 'Unknown' AND d.avg_est_revenue_per_active_listing IS NOT NULL
-  GROUP BY 1
+  SELECT lga_code_2016, ROUND(AVG(monthly_avg)::numeric, 2) AS avg_rev_12m
+  FROM property_month GROUP BY lga_code_2016
 ),
 ranked AS (
   SELECT
-    lga_name,
+    lga_code_2016,
     avg_rev_12m,
     RANK() OVER (ORDER BY avg_rev_12m DESC) AS r_desc,
     RANK() OVER (ORDER BY avg_rev_12m ASC)  AS r_asc
   FROM lga_rev_12m
 ),
 top_bottom AS (
-  SELECT lga_name, avg_rev_12m, 'TOP_3' AS bucket
+  SELECT lga_code_2016, avg_rev_12m, 'TOP_3' AS bucket
   FROM ranked
   WHERE r_desc <= 3
   UNION ALL
-  SELECT lga_name, avg_rev_12m, 'BOTTOM_3' AS bucket
+  SELECT lga_code_2016, avg_rev_12m, 'BOTTOM_3' AS bucket
   FROM ranked
   WHERE r_asc <= 3
 )
 SELECT
   tb.bucket,
-  tb.lga_name,
+  dl.lga_name AS property_lga,
   tb.avg_rev_12m,
   g02.median_age_persons,
   g02.median_mortgage_repay_monthly,
@@ -48,7 +53,7 @@ SELECT
   g01.comp_yr_10
 FROM top_bottom tb
 LEFT JOIN gold.dim_lga dl
-  ON dl.lga_name = tb.lga_name
+  ON dl.lga_code_2016 = tb.lga_code_2016
 LEFT JOIN gold.ref_census_g01 g01
   ON g01.lga_code_2016 = dl.lga_code_2016
 LEFT JOIN gold.ref_census_g02 g02
