@@ -1,0 +1,15 @@
+.DS_Store
+*.pdf
+*.csv
+*.env
+.env*
+profiles.yml
+*.pem
+*credentials*.json
+*service-account*.json
+target/
+dbt_packages/
+logs/
+__pycache__/
+.venv/
+.gitkeep
