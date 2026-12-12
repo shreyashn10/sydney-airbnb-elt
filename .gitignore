@@ -13,3 +13,6 @@ logs/
 __pycache__/
 .venv/
 .gitkeep
+
+.venv-*/
+.airflow/

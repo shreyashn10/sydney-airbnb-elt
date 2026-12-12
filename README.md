@@ -62,6 +62,30 @@ These figures predate the history and geography fixes and come from the original
 
 **Reading the estimates.** Active listings have `has_availability = true`. The revised queries use `30 − availability_30` for active observations with availability from 0 to 30. Missing or invalid availability leaves estimated nights and revenue unknown. Blocked dates can still look like bookings. The mortgage benchmark is 12 times the 2016 median monthly repayment. Expenses and individual loan terms are outside the analysis. The original Question A figures used host residence. The revised query groups by property LGA. Rerun it before quoting property rankings.
 
+## Local setup
+
+Use Python 3.12.13 and uv. Separate environments isolate Airflow, dbt and test dependencies. The lock files were resolved on macOS arm64. For a different platform, regenerate the relevant lock from its direct pins with `uv pip compile requirements/airflow.txt --python-version 3.12 -o requirements/airflow.lock`, substituting the environment name. In managed Composer or dbt Cloud environments, use the platform's supported runtime and check compatibility before changing packages.
+
+```bash
+for name in airflow dbt test
+do
+  uv venv ".venv-$name" --python 3.12.13
+  uv pip sync --python ".venv-$name/bin/python" "requirements/$name.lock"
+  uv pip check --python ".venv-$name/bin/python"
+done
+.venv-test/bin/python -m unittest discover -s tests -v
+AIRFLOW_HOME="$PWD/.airflow" .venv-airflow/bin/python -c 'from dag_airbnb_bronze_loader import dag; dag.validate(); print(dag.task_ids)'
+```
+
+For a local worker, copy `config/airflow.env.example` to an ignored `.env` file, edit the values and export them before launching Airflow. For local dbt, copy [the example profile](config/profiles.example.yml) to a dedicated directory outside the checkout as `profiles.yml`. Set `DBT_PROFILES_DIR` to that directory and supply `DBT_HOST`, `DBT_USER` and `DBT_ENV_SECRET_PASSWORD` through your environment. The profile defaults to port 5432 and required TLS. Use a dedicated database because the schema macro writes directly to the named schemas.
+
+```bash
+.venv-dbt/bin/dbt parse --project-dir dbt_cloud
+.venv-dbt/bin/dbt debug --project-dir dbt_cloud
+```
+
+Parsing checks project configuration. Debugging requires a live connection. Run builds only after the Bronze inputs are available.
+
 ## Run the project
 
 1. Prepare an empty PostgreSQL database named `airbnb_dw` with a compatible dbt PostgreSQL adapter. Run [part_1.sql](part_1.sql) once. **It drops and recreates the five Bronze tables.**
@@ -75,7 +99,7 @@ These figures predate the history and geography fixes and come from the original
 | `data/raw/NSW_LGA/NSW_LGA_CODE.csv` | 129 |
 | `data/raw/NSW_LGA/NSW_LGA_SUBURB.csv` | 4,470 |
 
-3. Configure Airflow with the Google and PostgreSQL providers and connections `google_cloud_default` and `postgres_airbnb`. Replace `your-gcs-bucket-name` in the DAG with the bucket name and deploy the Python file to Composer.
+3. Set the worker environment using [the Airflow example](config/airflow.env.example). Supply `AIRBNB_GCS_BUCKET` as a bare bucket name and deploy the DAG to Composer. The prefix defaults to `data/raw`. Set `AIRBNB_GCP_CONN_ID` and `AIRBNB_POSTGRES_CONN_ID` to the names of existing Airflow connections. Keep credentials in the connection backend. Each download and its cleaned copy share a temporary directory removed on success or exception.
 4. Configure dbt Cloud with [dbt_cloud](dbt_cloud) as the project directory and a connection to the same database. For local dbt, configure the `airbnb_postgres` profile outside this repository.
 5. Trigger `airbnb_bronze_loader` with `{"listings_file":"05_2020.csv"}`. Check all tasks, then run `dbt build` in the dbt project. Repeat for each month in order through `04_2021.csv`, running dbt after each file. The DAG does not launch dbt.
 6. Check coverage before running [the analysis](part_4.sql).
@@ -108,4 +132,4 @@ Expect 12 rows spanning May 2020 to April 2021. The [mapping tests](dbt_cloud/mo
 
 ### Regression checks
 
-Use Python 3.9+ with Jinja2 installed. Run `python3 -m unittest discover -s tests -v` from the repository root for synthetic SQLite checks using adapted model SQL and mocked ingestion checks. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not execute Airflow, native PostgreSQL COPY, dbt materialisations or the snapshot engine.
+Run `.venv-test/bin/python -m unittest discover -s tests -v` from the repository root for synthetic SQLite checks using adapted model SQL and mocked ingestion checks. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not execute Airflow, native PostgreSQL COPY, dbt materialisations or the snapshot engine.
