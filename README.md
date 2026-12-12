@@ -13,14 +13,14 @@ flowchart TD
     C --> D["dbt Silver · cleaned listings"]
     C --> E["dbt Silver · Census and LGA mappings"]
     D --> F["Host and listing snapshots"]
-    F --> G["Monthly listing facts"]
-    F --> H["Host and listing dimensions"]
+    D --> G["Monthly listing facts"]
+    D --> H["Versioned host and listing dimensions"]
+    H --> G
     E --> I["Geographic dimensions and Census references"]
     G --> J["Gold views · listing area, property type and host area"]
     H --> J
     E --> J
-    F --> J
-    D --> J
+    E --> H
     I --> J
     J --> K["Five business queries"]
     G --> K
@@ -38,11 +38,19 @@ The [Airflow DAG](dag_airbnb_bronze_loader.py) downloads CSV files to temporary 
 | [Gold](dbt_cloud/models/gold) | Four dimensions, two Census references and a fact table with one row per listing, host and month |
 | [Data marts](dbt_cloud/models/gold/mart) | Three monthly views covering listing activity and prices, property mix and superhost rates, and revenue by host location |
 
-The [host history helper](dbt_cloud/models/gold/helpers/scd_link_host_month.sql) matches host versions to monthly validity windows. The host mart independently matches snapshots by scrape month.
+### Historical and geographic joins
+
+Silver retains one listing observation per listing and scrape date. Host observations use the highest scrape ID then lowest listing ID for a same-day tie. Each dbt timestamp snapshot receives only the latest known observation per ID. Missing months do not imply deletion. Snapshots record forward changes for audit. To support rebuilding from retained Silver observations, the dimensions independently use LEAD over all observed dates. Each version starts on the scrape date and ends just before the next version starts. Missing observations cannot establish when an attribute actually changed.
+
+The [monthly fact](dbt_cloud/models/gold/fact_listings_monthly.sql) keeps the latest observation per listing and calendar month and resolves both version keys on its actual scrape date. Use `listing_sk` and `host_sk` for dimension joins. Filter on `valid_to is null` for current-only lookups. The [host helper](dbt_cloud/models/gold/helpers/listing_month_with_host.sql) replaces `scd_link_host_month` and preserves the listing-month grain.
+
+The [geographic lookup](dbt_cloud/models/gold/geo_lookup.sql) combines LGA names, normalised LGA aliases and suburb names. A name maps to a code only if all candidates agree. Check `host_geo_status` and `listing_geo_status` for ambiguous or unmapped observations. The host mart retains these under Unknown. Question A excludes Unknown, B requires resolved complete pairs, D requires every observation to resolve and E requires one consistent resolved LGA across the period. These exclusions change the eligible population.
+
+**Migration.** Build in an isolated database first. Preserve old snapshots for comparison and start clean snapshot targets if prior versions overlap. Rebuild the downstream dimensions, facts and marts together using complete Silver history. Retire the old helper view after checking external dependencies. Do not use a blanket full refresh to restore Silver. Compare counts, unresolved shares and revenue before adopting the new results.
 
 ## Findings
 
-These figures come from the original project report. The source CSVs and database are external, so the results have not been independently reproduced here. [part_4.sql](part_4.sql) contains all five queries in order.
+These figures predate the history and geography fixes and come from the original project report. The source CSVs and database are external, so the results have not been independently reproduced here. [part_4.sql](part_4.sql) contains all five queries in order.
 
 | Question | Reported result |
 | --- | --- |
@@ -87,7 +95,8 @@ Expect 12 rows spanning May 2020 to April 2021. The [mapping tests](dbt_cloud/mo
 ### Limits to check before reusing the pipeline
 
 - **Replay and backfill.** Bronze accepts duplicate uploads. [Silver](dbt_cloud/models/silver/airbnb_listings_clean.sql) processes one unseen month per build, choosing the largest eligible row count and breaking ties by latest month. A single full refresh cannot rebuild all months. Corrections to processed months need separate handling.
-- **History.** Snapshot inputs can contain several months for one entity key. Check for overlapping versions and multiple current rows. Some historical analyses use current listing attributes, so later changes can affect earlier groupings.
-- **Geography.** Suburbs can map to several LGAs. The host mart's LGA-name fallback can repeat a fact for each matching suburb. Check join counts and unmatched locations before interpreting totals. Question B counts joined rows, which may differ from distinct neighbourhoods with complete data.
+- **Mapping coverage.** Review unresolved shares by month and confirm the source meaning of each neighbourhood field before interpreting rankings. Equal names alone cannot prove a geographic match.
 
-Developed by Shreyash Narayane for Big Data Engineering at the University of Technology Sydney, Spring 2025.
+### Regression checks
+
+Run `python3 tests/test_history.py` from the repository root for synthetic SQLite checks using adapted model SQL. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not exercise the dbt snapshot engine.

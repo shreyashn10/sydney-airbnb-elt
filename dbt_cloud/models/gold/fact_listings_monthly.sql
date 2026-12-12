@@ -1,56 +1,19 @@
-{{ config(materialized='table', schema='gold') }}
-
-with ls as (  
-  select
-    listing_id,
-    host_id,
-    price,
-    has_availability,
-    availability_30,
-    scraped_date,
-    scraped_ts,
-    dbt_valid_from,
-    dbt_valid_to
-  from {{ ref('listing_snapshot') }}
-),
-
--- Derive the month key; prefer the explicit scraped_date when present,
--- otherwise fall back to dbt_valid_from (snapshot version start)
-with_month as (
-  select
-    listing_id,
-    host_id,
-    date_trunc('month', coalesce(scraped_date, dbt_valid_from::date))::date as month_start,
-    price,
-    has_availability,
-    availability_30,
-    scraped_date,
-    scraped_ts
-  from ls
-),
-
--- If multiple versions exist for the same listing/host/month, keep the latest version
-ranked as (
-  select
-    listing_id,
-    host_id,
-    month_start,
-    price,
-    has_availability,
-    availability_30,
-    row_number() over (
-      partition by listing_id, host_id, month_start
-      order by scraped_ts desc, scraped_date desc
-    ) as rn
-  from with_month
+with ranked as (
+  select o.*, date_trunc('month', scraped_date)::date as month_start,
+         row_number() over (
+           partition by listing_id, date_trunc('month', scraped_date)
+           order by scraped_date desc
+         ) as rn
+  from {{ ref('listing_observations') }} o
 )
-
-select
-  listing_id,
-  host_id,
-  month_start,
-  price,
-  has_availability,
-  availability_30
-from ranked
-where rn = 1
+select r.listing_id, r.host_id, r.month_start, r.scraped_date,
+       l.listing_sk, h.host_sk, r.price, r.has_availability,
+       r.availability_30, r.review_scores_rating
+from ranked r
+left join {{ ref('dim_listing') }} l
+  on l.listing_id = r.listing_id and r.scraped_date >= l.valid_from
+ and (l.valid_to is null or r.scraped_date < l.valid_to)
+left join {{ ref('dim_host') }} h
+  on h.host_id = r.host_id and r.scraped_date >= h.valid_from
+ and (h.valid_to is null or r.scraped_date < h.valid_to)
+where r.rn = 1

@@ -13,6 +13,7 @@ lga_rev_12m AS (
   FROM gold.dm_host_neighbourhood d
   JOIN last_12 w
     ON d.month_start >= w.min_month
+  WHERE d.host_neighbourhood_lga <> 'Unknown' AND d.avg_est_revenue_per_active_listing IS NOT NULL
   GROUP BY 1
 ),
 ranked AS (
@@ -72,15 +73,11 @@ neigh_rev AS (
   JOIN last_12 w ON d.month_start >= w.min_month
   GROUP BY d.listing_neighbourhood
 ),
--- map neighbourhood to LGA code (gold bridge)
 neigh_lga AS (
-  SELECT
-    nr.listing_neighbourhood,
-    nr.avg_rev_12m,
-    ds.lga_code_2016
+  SELECT nr.*, geo.lga_code_2016
   FROM neigh_rev nr
-  LEFT JOIN gold.dim_suburb ds
-    ON LOWER(TRIM(ds.suburb_name)) = LOWER(TRIM(nr.listing_neighbourhood))
+  JOIN gold.geo_lookup geo ON geo.place = LOWER(TRIM(nr.listing_neighbourhood))
+  WHERE nr.avg_rev_12m IS NOT NULL
 ),
 -- attach median age from ref_census_g02
 neigh_with_age AS (
@@ -135,7 +132,7 @@ detail AS (
     (f.has_availability IS TRUE) AS is_active
   FROM gold.fact_listings_monthly f
   JOIN gold.dim_listing dl
-    ON dl.listing_id = f.listing_id
+    ON dl.listing_sk = f.listing_sk
   JOIN last_12 w
     ON f.month_start >= w.min_month
   JOIN top5_neighbourhoods t5
@@ -191,38 +188,16 @@ WITH last_12 AS (
   FROM gold.fact_listings_monthly
 ),
 
--- listings seen in the last 12 months (host joins witj listing)
-host_listings AS (
-  SELECT DISTINCT f.host_id, f.listing_id
+-- Only classify portfolios with every observed location resolved.
+per_host AS (
+  SELECT f.host_id, COUNT(DISTINCT dl.listing_lga_code) AS distinct_lgas
   FROM gold.fact_listings_monthly f
   JOIN last_12 w ON f.month_start >= w.min_month
-),
-
--- multi-listing hosts (more than 1 distinct listings in the last 12 months)
-multi_hosts AS (
-  SELECT host_id
-  FROM host_listings
-  GROUP BY host_id
-  HAVING COUNT(DISTINCT listing_id) >= 2
-),
-
--- map each host's listings to LGA code (via neighbourhood to (suburb to LGA))
-host_lgas AS (
-  SELECT DISTINCT
-    hl.host_id,
-    ds.lga_code_2016
-  FROM host_listings hl
-  JOIN multi_hosts mh          ON mh.host_id = hl.host_id
-  JOIN gold.dim_listing dl     ON dl.listing_id = hl.listing_id
-  LEFT JOIN gold.dim_suburb ds ON LOWER(TRIM(ds.suburb_name)) = LOWER(TRIM(dl.listing_neighbourhood))
-  WHERE ds.lga_code_2016 IS NOT NULL
-),
-
--- count distinct LGAs per host
-per_host AS (
-  SELECT host_id, COUNT(DISTINCT lga_code_2016) AS distinct_lgas
-  FROM host_lgas
-  GROUP BY host_id
+  LEFT JOIN gold.dim_listing dl ON dl.listing_sk = f.listing_sk
+  WHERE f.host_id IS NOT NULL
+  GROUP BY f.host_id
+  HAVING COUNT(DISTINCT f.listing_id) >= 2
+     AND COUNT(dl.listing_lga_code) = COUNT(*)
 )
 
 -- 1) % of hosts in 1 LGA vs >=2 LGAs
@@ -280,17 +255,16 @@ host_12m_revenue AS (
   GROUP BY f.host_id
 ),
 
--- Resolve each host to an LGA via their listing's neighbourhood
+-- Require one consistent resolved property LGA across the full window.
 host_lga AS (
-  SELECT
-    shl.host_id,
-    ds.lga_code_2016
-  FROM single_host_listing shl
-  JOIN gold.dim_listing dl
-    ON dl.listing_id = shl.listing_id
-  LEFT JOIN gold.dim_suburb ds
-    ON LOWER(TRIM(ds.suburb_name)) = LOWER(TRIM(dl.listing_neighbourhood))
-  WHERE ds.lga_code_2016 IS NOT NULL
+  SELECT f.host_id, MIN(dl.listing_lga_code) AS lga_code_2016
+  FROM gold.fact_listings_monthly f
+  JOIN last_12 w ON f.month_start >= w.min_month
+  JOIN single_host_listing shl USING (host_id, listing_id)
+  LEFT JOIN gold.dim_listing dl ON dl.listing_sk = f.listing_sk
+  GROUP BY f.host_id
+  HAVING COUNT(dl.listing_lga_code) = COUNT(*)
+     AND COUNT(DISTINCT dl.listing_lga_code) = 1
 ),
 
 -- Bring in annualised median mortgage per LGA (from census)
