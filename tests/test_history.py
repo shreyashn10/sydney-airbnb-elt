@@ -89,6 +89,34 @@ class History(unittest.TestCase):
         self.assertEqual(self.rows(sql.replace("::numeric", "") + " select * from lga_rev_12m order by 1"),
                          [(1, 166.67), (2, 200)])
 
+    def test_unknown_availability_and_gap(self):
+        self.db.execute("update listing_observations set availability_30=null where listing_id=30")
+        self.db.execute("update listing_observations set availability_30=31 where listing_id=21")
+        self.db.execute("update listing_observations set scraped_date='2020-08-20' where listing_id=30")
+        for name in ('fact_listings_monthly', 'listing_month_with_host', 'dm_property_type'):
+            self.db.execute("drop table " + name)
+            self.db.execute("create table " + name + " as " + render(next(DBT.rglob(name+'.sql')).read_text()))
+        self.assertEqual(self.rows("select estimated_nights from fact_listings_monthly where listing_id in (21,30)"), [(None,), (None,)])
+        self.assertEqual(self.rows("select total_stays, avg_est_revenue_per_active_listing, pct_change_active_listings from dm_property_type where month_start='2020-08-01'"), [(None, None, None)])
+        self.assertEqual(self.rows(self.queries[5]), [])
+
+    def test_analysis_coverage(self):
+        self.assertEqual(self.rows(self.queries[4])[0][-3:], (1, 0, 2))
+        self.db.execute('update dim_listing set listing_lga_code=null where listing_id=21')
+        self.assertEqual(self.rows(self.queries[4])[0][-3:], (0, 1, 2))
+        self.db.execute('alter table ref_census_g02 add column median_age_persons int')
+        self.db.execute('update ref_census_g02 set median_age_persons=40')
+        self.db.execute('insert into ref_census_g02 values(1,5,40)')
+        self.db.execute("update dm_listing_neighbourhood set avg_est_revenue_per_active_listing=null where listing_neighbourhood='two'")
+        sql = self.queries[2].split('  CORR(')[0].replace('::double precision','')
+        self.assertEqual(self.rows(sql + ' count(*) from neigh_with_age'), [(2,)])
+        self.db.execute("update fact_listings_monthly set has_availability=0 where listing_id=10")
+        sql = self.queries[3].replace('::numeric','')
+        results = self.rows(sql)
+        self.assertTrue(results)
+        self.assertFalse(any(r[0] == 'three' for r in results))
+        self.assertTrue(all(r[4] is not None and r[6] > 0 for r in results))
+
     def test_versions(self):
         self.assertEqual(self.rows("""
           select accommodates, host_is_superhost, host_lga_code

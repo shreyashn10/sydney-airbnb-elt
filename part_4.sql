@@ -9,12 +9,12 @@ WITH last_12 AS (
 ),
 property_month AS (
   SELECT dl.listing_lga_code AS lga_code_2016, f.month_start,
-         AVG(GREATEST(0, 30 - COALESCE(f.availability_30, 0)) * f.price) AS monthly_avg
+         AVG(f.estimated_nights * f.price) AS monthly_avg
   FROM gold.fact_listings_monthly f
   JOIN gold.dim_listing dl ON dl.listing_sk = f.listing_sk
   JOIN last_12 w ON f.month_start >= w.min_month
   WHERE dl.listing_lga_code IS NOT NULL AND f.has_availability IS TRUE
-    AND f.price IS NOT NULL
+    AND f.price IS NOT NULL AND f.estimated_nights IS NOT NULL
   GROUP BY dl.listing_lga_code, f.month_start
 ),
 lga_rev_12m AS (
@@ -89,16 +89,18 @@ neigh_with_age AS (
   SELECT
     nl.listing_neighbourhood,
     nl.avg_rev_12m,
-    g02.median_age_persons::double precision AS median_age
+    MIN(g02.median_age_persons)::double precision AS median_age
   FROM neigh_lga nl
   LEFT JOIN gold.ref_census_g02 g02
     ON g02.lga_code_2016 = nl.lga_code_2016
   WHERE nl.lga_code_2016 IS NOT NULL
     AND g02.median_age_persons IS NOT NULL
+  GROUP BY nl.listing_neighbourhood, nl.avg_rev_12m
+  HAVING COUNT(DISTINCT g02.median_age_persons) = 1
 )
 SELECT
   CORR(median_age, avg_rev_12m::double precision) AS pearson_r,
-  COUNT(*) AS n_neighbourhoods
+  COUNT(DISTINCT listing_neighbourhood) AS n_neighbourhoods
 FROM neigh_with_age;
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -116,10 +118,12 @@ top5_neighbourhoods AS (
     SELECT
       d.listing_neighbourhood,
       AVG(d.avg_est_revenue_per_active_listing) AS avg_rev_12m,
-      RANK() OVER (ORDER BY AVG(d.avg_est_revenue_per_active_listing) DESC) AS rnk
+      ROW_NUMBER() OVER (ORDER BY AVG(d.avg_est_revenue_per_active_listing) DESC NULLS LAST, d.listing_neighbourhood) AS rnk
     FROM gold.dm_listing_neighbourhood d
     JOIN last_12 w ON d.month_start >= w.min_month
+    WHERE d.listing_neighbourhood IS NOT NULL
     GROUP BY d.listing_neighbourhood
+    HAVING COUNT(d.avg_est_revenue_per_active_listing) > 0
   ) x
   WHERE rnk <= 5
 ),
@@ -133,7 +137,7 @@ detail AS (
     dl.accommodates,
     f.month_start,
     -- stays only make sense for active listings
-    GREATEST(0, 30 - COALESCE(f.availability_30, 0)) AS stays,
+    f.estimated_nights AS stays,
     (f.has_availability IS TRUE) AS is_active
   FROM gold.fact_listings_monthly f
   JOIN gold.dim_listing dl
@@ -156,6 +160,7 @@ by_type AS (
     AVG(stays::numeric) FILTER (WHERE is_active)            AS avg_stays_active,
     COUNT(DISTINCT month_start)                              AS months_covered
   FROM detail
+  WHERE is_active AND stays IS NOT NULL
   GROUP BY listing_neighbourhood, property_type, room_type, accommodates
 ),
 
@@ -165,9 +170,9 @@ ranked AS (
     b.*,
     ROW_NUMBER() OVER (
       PARTITION BY listing_neighbourhood
-      ORDER BY total_stays_active DESC,
-               avg_stays_active DESC,
-               active_listing_months DESC
+      ORDER BY total_stays_active DESC NULLS LAST,
+               avg_stays_active DESC NULLS LAST,
+               active_listing_months DESC, property_type, room_type, accommodates
     ) AS rn
   FROM by_type b
 )
@@ -195,25 +200,26 @@ WITH last_12 AS (
 
 -- Only classify portfolios with every observed location resolved.
 per_host AS (
-  SELECT f.host_id, COUNT(DISTINCT dl.listing_lga_code) AS distinct_lgas
+  SELECT f.host_id, COUNT(DISTINCT dl.listing_lga_code) AS distinct_lgas,
+         COUNT(dl.listing_lga_code) AS mapped, COUNT(*) AS observations
   FROM gold.fact_listings_monthly f
   JOIN last_12 w ON f.month_start >= w.min_month
   LEFT JOIN gold.dim_listing dl ON dl.listing_sk = f.listing_sk
   WHERE f.host_id IS NOT NULL
   GROUP BY f.host_id
   HAVING COUNT(DISTINCT f.listing_id) >= 2
-     AND COUNT(dl.listing_lga_code) = COUNT(*)
 )
-
--- 1) % of hosts in 1 LGA vs >=2 LGAs
 SELECT
-  SUM(CASE WHEN distinct_lgas = 1 THEN 1 ELSE 0 END)                    AS hosts_in_one_lga,
-  SUM(CASE WHEN distinct_lgas >= 2 THEN 1 ELSE 0 END)                   AS hosts_in_multiple_lgas,
-  COUNT(*)                                                               AS total_multi_listing_hosts,
-  ROUND(100.0 * SUM(CASE WHEN distinct_lgas = 1 THEN 1 ELSE 0 END)
-        / NULLIF(COUNT(*),0), 2)                                        AS pct_in_one_lga,
-  ROUND(100.0 * SUM(CASE WHEN distinct_lgas >= 2 THEN 1 ELSE 0 END)
-        / NULLIF(COUNT(*),0), 2)                                        AS pct_in_multiple_lgas
+  COUNT(*) FILTER (WHERE mapped = observations AND distinct_lgas = 1) AS hosts_in_one_lga,
+  COUNT(*) FILTER (WHERE mapped = observations AND distinct_lgas >= 2) AS hosts_in_multiple_lgas,
+  COUNT(*) FILTER (WHERE mapped = observations) AS fully_mapped_hosts,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE mapped = observations AND distinct_lgas = 1)
+        / NULLIF(COUNT(*) FILTER (WHERE mapped = observations), 0), 2) AS pct_in_one_lga,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE mapped = observations AND distinct_lgas >= 2)
+        / NULLIF(COUNT(*) FILTER (WHERE mapped = observations), 0), 2) AS pct_in_multiple_lgas,
+  COUNT(*) FILTER (WHERE mapped > 0 AND mapped < observations) AS partially_mapped_hosts,
+  COUNT(*) FILTER (WHERE mapped = 0) AS unmapped_hosts,
+  COUNT(*) AS total_multi_listing_hosts
 FROM per_host;
 
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -242,13 +248,13 @@ single_host_listing AS (
   GROUP BY host_id
 ),
 
--- Compute per-host 12-month estimated revenue (for active months onlyy)
+-- Compute per-host 12-month estimated revenue (for active months only)
 host_12m_revenue AS (
   SELECT
     f.host_id,
     SUM(
       CASE WHEN f.has_availability IS TRUE
-           THEN GREATEST(0, 30 - COALESCE(f.availability_30, 0)) * f.price
+           THEN f.estimated_nights * f.price
            ELSE 0
       END
     )::numeric(14,2) AS revenue_12m
@@ -258,6 +264,8 @@ host_12m_revenue AS (
     ON shl.host_id = f.host_id
    AND shl.listing_id = f.listing_id
   GROUP BY f.host_id
+  HAVING COUNT(*) FILTER (WHERE f.has_availability IS TRUE
+                          AND (f.price IS NULL OR f.estimated_nights IS NULL)) = 0
 ),
 
 -- Require one consistent resolved property LGA across the full window.

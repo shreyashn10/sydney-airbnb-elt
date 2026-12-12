@@ -5,7 +5,7 @@ with base as (
          coalesce(d.lga_name, 'Unknown') as host_neighbourhood_lga,
          coalesce(f.has_availability, false) as is_active,
          case when f.has_availability then
-           greatest(0, 30 - coalesce(f.availability_30, 0)) * f.price
+           f.estimated_nights * f.price
          else 0 end as est_revenue_active_listing
   from {{ ref('listing_month_with_host') }} f
   left join {{ ref('dim_lga') }} d on d.lga_code_2016 = f.host_lga_code

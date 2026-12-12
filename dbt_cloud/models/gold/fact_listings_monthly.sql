@@ -8,7 +8,9 @@ with ranked as (
 )
 select r.listing_id, r.host_id, r.month_start, r.scraped_date,
        l.listing_sk, h.host_sk, r.price, r.has_availability,
-       r.availability_30, r.review_scores_rating
+       r.availability_30, r.review_scores_rating,
+       case when r.has_availability and r.availability_30 between 0 and 30
+            then 30 - r.availability_30 end as estimated_nights
 from ranked r
 left join {{ ref('dim_listing') }} l
   on l.listing_id = r.listing_id and r.scraped_date >= l.valid_from

@@ -67,9 +67,9 @@ class Loading(unittest.TestCase):
         db.execute("insert into bronze values(2,'2020-06-01',1,'H','2019',150)")
         sql = (ROOT/'dbt_cloud/models/silver/airbnb_listings_clean.sql').read_text()
         sql = sql[sql.index('with bronze_all'):sql.index('typed as (')].rstrip().rstrip(',')
-        sql = sql.replace("{{ source('bronze', 'airbnb_listings_raw') }}", 'bronze')
+        sql = sql.replace("{{ ref('listing_validation') }}", 'bronze').replace('rejection_reason is null','1=1')
         sql = sql.replace("{{ this }}", 'silver').replace("date_trunc('month', scraped_date::date)::date", 'scraped_date')
-        sql = sql.replace('(listing_id::bigint, scraped_date::date)', 'listing_id')
+        sql = sql.replace('(listing_key, scraped_date::date)', 'listing_id')
         sql = sql.replace('is distinct from', 'is not')
         sql += ' select listing_id, scraped_month, batch_ts, price from filtered order by 2,1'
         full = re.sub(r'{% if is_incremental\(\) %}.*?{% endif %}', '', sql, flags=re.S)

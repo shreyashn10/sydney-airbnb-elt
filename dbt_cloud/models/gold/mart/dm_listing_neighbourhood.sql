@@ -29,9 +29,9 @@ select
 
   avg(review_scores_rating) filter (where coalesce(has_availability,false)) as avg_rating_active,
 
-  sum( greatest(0, 30 - coalesce(availability_30,0)) ) filter (where coalesce(has_availability,false))    as total_stays,
+  sum( estimated_nights ) filter (where coalesce(has_availability,false))    as total_stays,
 
-  avg( greatest(0, 30 - coalesce(availability_30,0)) * price )  filter (where coalesce(has_availability,false))::numeric(14,2) as avg_est_revenue_per_active_listing
+  avg( estimated_nights * price )  filter (where coalesce(has_availability,false))::numeric(14,2) as avg_est_revenue_per_active_listing
 from f
 group by 1,2
 ), previous as (

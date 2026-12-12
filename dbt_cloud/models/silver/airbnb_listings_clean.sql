@@ -9,12 +9,12 @@
 -- Month is the replacement partition. Observation identity remains listing + date.
 with bronze_all as (
   select *, date_trunc('month', scraped_date::date)::date as scraped_month
-  from {{ source('bronze', 'airbnb_listings_raw') }}
-  where host_name is not null and host_since is not null
+  from {{ ref('listing_validation') }}
+  where rejection_reason is null
 ),
 batches as (
   select scraped_month, max(ingested_at) as batch_ts,
-         count(distinct (listing_id::bigint, scraped_date::date)) as expected_rows
+         count(distinct (listing_key, scraped_date::date)) as expected_rows
   from bronze_all
   group by scraped_month
 ),
@@ -41,11 +41,11 @@ filtered as (
 typed as (
   select
       scraped_month, batch_ts,
-      listing_id::bigint                               as listing_id,
-      scrape_id::bigint                                as scrape_id,
-      to_date(scraped_date, 'YYYY-MM-DD')              as scraped_date,
+      listing_key                               as listing_id,
+      {{ safe_number('scrape_id', 'bigint', 9223372036854775807) }}                                as scrape_id,
+      scraped_date::date              as scraped_date,
 
-      host_id::bigint                                  as host_id,
+      host_key                                  as host_id,
       nullif(trim(host_name), '')                      as host_name,
       host_since,
 
@@ -59,24 +59,24 @@ typed as (
 
       lower(trim(property_type))                       as property_type,
       lower(trim(room_type))                           as room_type,
-      nullif(accommodates, '')::int                    as accommodates,
+      {{ safe_number('accommodates') }}                    as accommodates,
 
-      replace(replace(replace(price, '$', ''), ',', ''), ' ', '')::numeric(12,2) as price,
+      valid_price as price,
 
       case lower(trim(has_availability))
         when 't' then true when 'true' then true
         when 'y' then true when 'yes' then true
         when '1' then true else false end             as has_availability,
 
-      nullif(availability_30, '')::int                 as availability_30,
-      nullif(number_of_reviews, '')::int               as number_of_reviews,
+      valid_availability                 as availability_30,
+      {{ safe_number('number_of_reviews') }}               as number_of_reviews,
 
-      nullif(review_scores_rating, '')::numeric(5,2)          as review_scores_rating,
-      nullif(review_scores_accuracy, '')::numeric(5,2)        as review_scores_accuracy,
-      nullif(review_scores_cleanliness, '')::numeric(5,2)     as review_scores_cleanliness,
-      nullif(review_scores_checkin, '')::numeric(5,2)         as review_scores_checkin,
-      nullif(review_scores_communication, '')::numeric(5,2)   as review_scores_communication,
-      nullif(review_scores_value, '')::numeric(5,2)           as review_scores_value
+      {{ safe_number('review_scores_rating', 'numeric(5,2)', '999.99') }}          as review_scores_rating,
+      {{ safe_number('review_scores_accuracy', 'numeric(5,2)', '999.99') }}        as review_scores_accuracy,
+      {{ safe_number('review_scores_cleanliness', 'numeric(5,2)', '999.99') }}     as review_scores_cleanliness,
+      {{ safe_number('review_scores_checkin', 'numeric(5,2)', '999.99') }}         as review_scores_checkin,
+      {{ safe_number('review_scores_communication', 'numeric(5,2)', '999.99') }}   as review_scores_communication,
+      {{ safe_number('review_scores_value', 'numeric(5,2)', '999.99') }}           as review_scores_value
   from filtered
 ),
 
@@ -91,6 +91,7 @@ ranked as (
         (listing_neighbourhood is null),
         (accommodates is null),
         (price is null),
+        (availability_30 is null),
         scrape_id desc nulls last,
         to_jsonb(t)::text
     ) as rn

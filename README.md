@@ -33,7 +33,7 @@ The [Airflow DAG](dag_airbnb_bronze_loader.py) downloads CSV files to temporary 
 | Layer | What it produces |
 | --- | --- |
 | [Bronze](dbt_cloud/models/bronze/source.yml) | Five source declarations for tables created by [part_1.sql](part_1.sql) |
-| [Silver](dbt_cloud/models/silver) | Eight models that type and deduplicate listings, select Census fields, normalise geographic names and link suburbs to local government areas (LGAs) |
+| [Silver](dbt_cloud/models/silver) | Ten models that validate, track rejected rows, type and deduplicate listings, select Census fields, normalise geographic names and link suburbs to local government areas (LGAs) |
 | [Snapshots](dbt_cloud/snapshots) | Timestamp-based Type 2 history for hosts and listings using scrape dates |
 | [Gold](dbt_cloud/models/gold) | Four dimensions, two Census references and a fact table with one row per listing and month, using the latest observed host |
 | [Data marts](dbt_cloud/models/gold/mart) | Three monthly views covering listing activity, distinct hosts, superhost rate, monthly active and inactive changes, prices, property mix and superhost rates, and revenue by host location |
@@ -60,7 +60,7 @@ These figures predate the history and geography fixes and come from the original
 | D · How geographically concentrated were multi-listing hosts? | Of 3,747 hosts with mapped listings, 3,081 (82.23%) appeared in one LGA and 666 (17.77%) in multiple LGAs. |
 | E · Could one listing cover the local median mortgage? | Estimated annual gross revenue reached the benchmark for 173 of 335 hosts in Mosman (51.64%), 26 of 53 in Hunters Hill (49.06%) and 1,884 of 4,030 in Waverley (46.75%). |
 
-**Reading the estimates.** Active listings have `has_availability = true`. The queries estimate occupied nights as `max(0, 30 − coalesce(availability_30, 0))` and multiply by nightly price. Blocked dates can look like bookings, and missing availability implies 30 occupied nights. The mortgage benchmark is 12 times the 2016 median monthly repayment. Expenses and individual loan terms are outside the analysis. The original Question A figures used host residence. The revised query groups by property LGA. Rerun it before quoting property rankings.
+**Reading the estimates.** Active listings have `has_availability = true`. The revised queries use `30 − availability_30` for active observations with availability from 0 to 30. Missing or invalid availability leaves estimated nights and revenue unknown. Blocked dates can still look like bookings. The mortgage benchmark is 12 times the 2016 median monthly repayment. Expenses and individual loan terms are outside the analysis. The original Question A figures used host residence. The revised query groups by property LGA. Rerun it before quoting property rankings.
 
 ## Run the project
 
@@ -99,6 +99,13 @@ Expect 12 rows spanning May 2020 to April 2021. The [mapping tests](dbt_cloud/mo
 - **Rebuild.** [Silver](dbt_cloud/models/silver/airbnb_listings_clean.sql) replaces the earliest pending month per incremental build using delete+insert. A changed batch timestamp or observation count triggers reprocessing. Repeat builds for a backlog. Initial builds and full refreshes include every available eligible month. Snapshot audit history cannot reconstruct same-date corrections, so reporting dimensions derive from Silver.
 - **Mapping coverage.** Review unresolved shares by month and confirm the source meaning of each neighbourhood field before interpreting rankings. Equal names alone cannot prove a geographic match.
 
+### Data quality and interpretation
+
+- Inspect `silver.listing_rejections` by scrape date and rejection reason. It reflects current Bronze contents, so retain source objects separately for historical audit. Missing host name or start date, invalid entity IDs and blank scrape dates exclude a row. A dbt warning surfaces rejections. An entirely unusable month fails the batch test. Use `dbt build` to enforce tests.
+- Guarded numeric parsing accepts bounded nonnegative values. Invalid optional values become NULL. Inspect `silver.listing_validation` to compare raw price and availability with their parsed values. A zero availability value is valid. Estimated nights and revenue averages exclude unknown inputs. A partial sum may understate revenue, so Question E excludes hosts missing any active observation's price or estimated nights.
+- Both monthly change views require consecutive calendar months and a nonzero baseline. Question B uses one complete neighbourhood pair and excludes conflicting Census ages. Question C ranks configurations with observed active stays, including zero nights. Question D reports fully mapped, partially mapped and unmapped portfolios separately. Only fully mapped hosts enter the percentages.
+- After upgrading, rebuild Silver and downstream models from verified Bronze history with `dbt build --full-refresh` in an isolated environment. Previously processed batches may otherwise retain the earlier parsing rules. Recalculate business results after checking the new tests.
+
 ### Regression checks
 
-Run `python3 -m unittest discover -s tests -v` from the repository root for synthetic SQLite checks using adapted model SQL and mocked ingestion checks. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not execute Airflow, native PostgreSQL COPY, dbt materialisations or the snapshot engine.
+Use Python 3.9+ with Jinja2 installed. Run `python3 -m unittest discover -s tests -v` from the repository root for synthetic SQLite checks using adapted model SQL and mocked ingestion checks. These cover version changes, latest snapshot inputs, ambiguous and missing places, revenue preservation and portfolio eligibility. Run `dbt build` in the configured PostgreSQL environment for native execution and [integrity tests](dbt_cloud/tests). The portable checks do not execute Airflow, native PostgreSQL COPY, dbt materialisations or the snapshot engine.

@@ -43,60 +43,27 @@ agg as (
     avg(review_scores_rating) filter (where is_active)                as avg_rating_active,
 
     -- stays & revenue (active only)
-    sum( greatest(0, 30 - coalesce(availability_30,0)) )
+    sum( estimated_nights )
       filter (where is_active)                                        as total_stays,
-    avg( greatest(0, 30 - coalesce(availability_30,0)) * price )
+    avg( estimated_nights * price )
       filter (where is_active)::numeric(14,2)                         as avg_est_revenue_per_active_listing
   from f_enriched
   group by 1,2,3,4
 ),
 
--- Month-over-month % change
+-- A missing calendar month has no comparable baseline.
 final as (
-  select
-    property_type,
-    room_type,
-    accommodates,
-    month_start,
-
-    total_listings,
-    active_listings,
-    inactive_listings,
-    active_listing_rate_pct,
-
-    min_price_active,
-    max_price_active,
-    median_price_active,
-    avg_price_active,
-
-    distinct_hosts,
-    superhost_rate_pct,
-    avg_rating_active,
-    total_stays,
-    avg_est_revenue_per_active_listing,
-
-    case
-      when lag(active_listings) over (partition by property_type, room_type, accommodates order by month_start) > 0
-        then round(
-          100.0 * (active_listings
-                 - lag(active_listings) over (partition by property_type, room_type, accommodates order by month_start))
-          / lag(active_listings)  over (partition by property_type, room_type, accommodates order by month_start)
-        , 2)
-      else null
+  select agg.*,
+    case when lag(month_start) over w = month_start - interval '1 month'
+      then round(100.0 * (active_listings - lag(active_listings) over w)
+                 / nullif(lag(active_listings) over w, 0), 2)
     end as pct_change_active_listings,
-
-    case
-      when lag(inactive_listings) over (partition by property_type, room_type, accommodates order by month_start) > 0
-        then round(
-          100.0 * (inactive_listings
-                 - lag(inactive_listings) over (partition by property_type, room_type, accommodates order by month_start))
-          / lag(inactive_listings) over (partition by property_type, room_type, accommodates order by month_start)
-        , 2)
-      else null
+    case when lag(month_start) over w = month_start - interval '1 month'
+      then round(100.0 * (inactive_listings - lag(inactive_listings) over w)
+                 / nullif(lag(inactive_listings) over w, 0), 2)
     end as pct_change_inactive_listings
   from agg
+  window w as (partition by property_type, room_type, accommodates order by month_start)
 )
-
-select *
-from final
+select * from final
 order by property_type, room_type, accommodates, month_start
