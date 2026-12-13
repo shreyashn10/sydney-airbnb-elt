@@ -10,6 +10,7 @@ DBT = ROOT / "dbt_cloud"
 
 def render(sql):
     # Adapt the small set of PostgreSQL/dbt expressions used by these queries.
+    sql = re.sub(r"{% if var.*?{% endif %}", "", sql, flags=re.S)
     sql = re.sub(r"\{\{ ref\('([^']+)'\) \}\}", r"\1", sql)
     sql = re.sub(r"\{\{.*?\}\}|\{%.*?%\}", "", sql, flags=re.S)
     sql = re.sub(r"::(?:numeric\(\d+,\d+\)|date|timestamp|int)", "", sql)
@@ -50,7 +51,7 @@ class History(unittest.TestCase):
         """)
         for name in (
             "host_observations", "listing_observations", "dim_lga", "dim_suburb",
-            "geo_lookup", "dim_listing", "dim_host", "fact_listings_monthly",
+            "geo_lookup", "listing_geo_lookup", "dim_listing", "dim_host", "fact_listings_monthly",
             "listing_month_with_host", "dm_host_neighbourhood", "host_snapshot",
             "dm_listing_neighbourhood", "dm_property_type",
             "listing_snapshot",
@@ -147,7 +148,26 @@ class History(unittest.TestCase):
           select sum(total_listings) from dm_listing_neighbourhood
         """), [(6,)])
 
+    def test_legacy_rooms_and_quality(self):
+        self.db.executescript("""
+          update airbnb_listings_clean set property_type='apartment',
+            room_type=case when listing_id=10 then 'entire home/apt' else 'private room' end,
+            host_neighbourhood=null, price=case when listing_id=10 then 10001 else 10000 end;
+        """)
+        for model in ('listing_observations', 'host_observations', 'dim_host',
+                      'fact_listings_monthly', 'listing_month_with_host', 'monthly_quality'):
+            self.db.execute(f"drop table if exists {model}")
+            sql = next(DBT.rglob(model + '.sql')).read_text()
+            self.db.execute(f"create table {model} as " + render(sql))
+        self.assertEqual(self.rows("select distinct property_type from listing_observations order by 1"),
+                         [('entire apartment',), ('private room in apartment',)])
+        self.assertEqual(self.rows("""
+            select host_geo_status, sum(flagged_active), sum(revenue), sum(revenue_excluding_flagged)
+            from monthly_quality group by 1
+        """), [('missing', 2, 60002, 40000)])
+
     def test_geography(self):
+        self.assertEqual(self.rows("select lga_code_2016 from listing_geo_lookup where place='other'"), [(2,)])
         self.assertEqual(self.rows("""
           select est_revenue_per_host from dm_host_neighbourhood
           where host_neighbourhood_lga='REGION'

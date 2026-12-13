@@ -6,5 +6,5 @@ select o.*,
        geo.lga_code_2016 as listing_lga_code,
        coalesce(geo.status, 'unmapped') as listing_geo_status
 from {{ ref('listing_observations') }} o
-left join {{ ref('geo_lookup') }} geo
+left join {{ ref('listing_geo_lookup') }} geo
   on geo.place = lower(trim(o.listing_neighbourhood))

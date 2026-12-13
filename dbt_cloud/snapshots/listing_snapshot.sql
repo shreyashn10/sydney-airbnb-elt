@@ -8,6 +8,9 @@ select o.*, o.scraped_date::timestamp as scraped_ts,
 from (
   select listing_id, max(scraped_date) as scraped_date
   from {{ ref('listing_observations') }}
+  {% if var('snapshot_before', none) %}
+  where scraped_date < date '{{ modules.datetime.datetime.strptime(var("snapshot_before"), "%Y-%m-%d").date() }}'
+  {% endif %}
   group by listing_id
 ) latest
 join {{ ref('listing_observations') }} o using (listing_id, scraped_date)

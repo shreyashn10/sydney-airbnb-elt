@@ -81,7 +81,7 @@ neigh_rev AS (
 neigh_lga AS (
   SELECT nr.*, geo.lga_code_2016
   FROM neigh_rev nr
-  JOIN gold.geo_lookup geo ON geo.place = LOWER(TRIM(nr.listing_neighbourhood))
+  JOIN gold.listing_geo_lookup geo ON geo.place = LOWER(TRIM(nr.listing_neighbourhood))
   WHERE nr.avg_rev_12m IS NOT NULL
 ),
 -- attach median age from ref_census_g02
@@ -225,77 +225,31 @@ FROM per_host;
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 --4.e.
-WITH last_12 AS (
-  SELECT (MAX(month_start) - INTERVAL '11 months')::date AS min_month
-  FROM gold.fact_listings_monthly
-),
-
--- Hosts with exactly =1 distinct listing
-single_hosts AS (
-  SELECT host_id
-  FROM gold.fact_listings_monthly f
-  JOIN last_12 w ON f.month_start >= w.min_month
-  GROUP BY host_id
-  HAVING COUNT(DISTINCT listing_id) = 1
-),
-
--- Map each single-listing host to their sole listing_id
-single_host_listing AS (
-  SELECT host_id, MIN(listing_id) AS listing_id
-  FROM gold.fact_listings_monthly f
-  JOIN last_12 w ON f.month_start >= w.min_month
-  JOIN single_hosts sh USING (host_id)
-  GROUP BY host_id
-),
-
--- Compute per-host 12-month estimated revenue (for active months only)
-host_12m_revenue AS (
+-- Aggregate once per host. Keep unresolved rows until eligibility is decided.
+WITH host_totals AS (
   SELECT
     f.host_id,
-    SUM(
-      CASE WHEN f.has_availability IS TRUE
-           THEN f.estimated_nights * f.price
-           ELSE 0
-      END
-    )::numeric(14,2) AS revenue_12m
+    MIN(l.listing_lga_code) AS lga_code_2016,
+    SUM(CASE WHEN f.has_availability THEN f.price * f.estimated_nights ELSE 0 END) AS revenue_12m
   FROM gold.fact_listings_monthly f
-  JOIN last_12 w ON f.month_start >= w.min_month
-  JOIN single_host_listing shl
-    ON shl.host_id = f.host_id
-   AND shl.listing_id = f.listing_id
+  LEFT JOIN gold.dim_listing l USING (listing_sk)
+  WHERE f.month_start >= (
+    SELECT MAX(month_start) - INTERVAL '11 months' FROM gold.fact_listings_monthly
+  )
   GROUP BY f.host_id
-  HAVING COUNT(*) FILTER (WHERE f.has_availability IS TRUE
-                          AND (f.price IS NULL OR f.estimated_nights IS NULL)) = 0
+  HAVING COUNT(DISTINCT f.listing_id) = 1
+     AND COUNT(DISTINCT l.listing_lga_code) = 1
+     AND COUNT(l.listing_lga_code) = COUNT(*)
+     AND COUNT(*) FILTER (
+       WHERE f.has_availability AND (f.price IS NULL OR f.estimated_nights IS NULL)
+     ) = 0
 ),
-
--- Require one consistent resolved property LGA across the full window.
-host_lga AS (
-  SELECT f.host_id, MIN(dl.listing_lga_code) AS lga_code_2016
-  FROM gold.fact_listings_monthly f
-  JOIN last_12 w ON f.month_start >= w.min_month
-  JOIN single_host_listing shl USING (host_id, listing_id)
-  LEFT JOIN gold.dim_listing dl ON dl.listing_sk = f.listing_sk
-  GROUP BY f.host_id
-  HAVING COUNT(dl.listing_lga_code) = COUNT(*)
-     AND COUNT(DISTINCT dl.listing_lga_code) = 1
-),
-
--- Bring in annualised median mortgage per LGA (from census)
 host_with_mortgage AS (
-  SELECT
-    h.host_id,
-    h.revenue_12m,
-    hl.lga_code_2016,
-    (g02.median_mortgage_repay_monthly * 12)::numeric(14,2) AS mortgage_annual
-  FROM host_12m_revenue h
-  JOIN host_lga hl
-    ON hl.host_id = h.host_id
-  LEFT JOIN gold.ref_census_g02 g02
-    ON g02.lga_code_2016 = hl.lga_code_2016
-  WHERE g02.median_mortgage_repay_monthly IS NOT NULL
+  SELECT h.*, g.median_mortgage_repay_monthly * 12 AS mortgage_annual
+  FROM host_totals h
+  JOIN gold.ref_census_g02 g USING (lga_code_2016)
+  WHERE g.median_mortgage_repay_monthly IS NOT NULL
 ),
-
--- % of single-listing hosts whose revenue >= annualised mortgage, by LGA
 per_lga AS (
   SELECT
     dl.lga_name,
@@ -316,4 +270,3 @@ SELECT
   hosts_count
 FROM per_lga
 ORDER BY pct_hosts_cover_mortgage DESC, hosts_count DESC;
-

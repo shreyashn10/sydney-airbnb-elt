@@ -16,6 +16,8 @@ select parsed.*,
          case when host_key is null then 'invalid_host_id' end,
          case when nullif(trim(host_name), '') is null then 'missing_host_name' end,
          case when nullif(trim(host_since), '') is null then 'missing_host_since' end,
-         case when nullif(trim(scraped_date), '') is null then 'missing_scraped_date' end
+         case when nullif(trim(scraped_date), '') is null then 'missing_scraped_date'
+              when date_trunc('month', scraped_date::date)::date <> source_month
+              then 'source_month_mismatch' end
        ), '') as rejection_reason
 from parsed

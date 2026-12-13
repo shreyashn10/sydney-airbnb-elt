@@ -1,14 +1,17 @@
-# dag_airbnb_bronze_loader.py
-# Manual & static loaders for Bronze (Postgres) from GCS
-# Tasks: load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, load_airbnb_dynamic
+"""Load reference CSVs and complete monthly source files into Bronze.
 
+The filename owns the batch. Scrape dates are observations, never deletion keys.
+Silver quarantines observations outside their source month.
+"""
 from __future__ import annotations
 from datetime import date, datetime
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import os
 import csv
+import logging
+import os
+import re
 
 from airflow import DAG
 from airflow.models.param import Param
@@ -28,6 +31,9 @@ def _setting(name, default=""):
 def _postgres():
     return PostgresHook(postgres_conn_id=_setting("POSTGRES_CONN_ID", "postgres_airbnb"))
 
+
+LOG = logging.getLogger(__name__)
+FILE_PATTERN = r"^(0[1-9]|1[0-2])_[0-9]{4}\.csv$"
 
 # Bronze tables
 TBL_G01 = "bronze.census_g01_raw"
@@ -132,53 +138,77 @@ def _check_sequence(month, loaded):
         raise ValueError(f"Load {expected:%m_%Y} next or correct an earlier loaded month")
 
 
+def _file_month(filename):
+    if not isinstance(filename, str) or not re.fullmatch(FILE_PATTERN, filename):
+        raise ValueError("Expected a filename such as 07_2020.csv")
+    return datetime.strptime(filename, "%m_%Y.csv").date()
+
+
 def _publish_month(cur, month, replace_month):
-    # Both staging and publication use the same transaction and connection.
+    """Publish a complete staged file under a serialised source-month lock."""
+    filename = month.strftime("%m_%Y.csv")
     cur.execute("""
-        select count(*), count(*) filter (
-            where scraped_date::date >= %s and scraped_date::date < %s + interval '1 month'
-              and listing_id is not null
-        ), count(*) filter (where host_name is not null and host_since is not null)
+        select count(*) as total_rows,
+               count(*) filter (where date_trunc('month', scraped_date::date)::date = %s) as matching_rows,
+               count(*) filter (where date_trunc('month', scraped_date::date)::date = %s
+                   and nullif(trim(host_name), '') is not null
+                   and nullif(trim(host_since), '') is not null
+                   and listing_id is not null and host_id is not null) as eligible_rows
         from incoming
     """, (month, month))
-    total, valid, eligible = cur.fetchone()
-    if not total or valid != total or not eligible:
-        raise ValueError("Empty, unusable or wrong-month listing file")
+    total, matching, eligible = cur.fetchone()
+    if not eligible:
+        raise ValueError(f"{filename} has no usable rows in its declared month")
+    if matching != total:
+        LOG.warning("%s: preserving %d of %d rows outside the source month for Silver review",
+                    filename, total - matching, total)
 
     cur.execute("lock table bronze.airbnb_listings_raw in share row exclusive mode")
-    cur.execute("select distinct date_trunc('month', scraped_date::date)::date from bronze.airbnb_listings_raw")
+    cur.execute("select distinct source_month from bronze.airbnb_listings_raw")
     loaded = {row[0] for row in cur.fetchall()}
+    if None in loaded:
+        raise ValueError("Legacy Bronze rows lack source metadata. Reload from original files.")
     _check_sequence(month, loaded)
-    period = "scraped_date::date >= %s and scraped_date::date < %s + interval '1 month'"
     cols = ", ".join(COLS_LISTINGS)
     if month in loaded:
-        # Compare multisets so reordered files are no-ops and duplicates remain visible.
+        # Match duplicate counts as well as values, ignoring row order and ingestion time.
         cur.execute(f"""
-            with existing as (select {cols} from {TBL_LISTINGS} where {period})
+            with existing as (select {cols} from {TBL_LISTINGS} where source_file = %s)
             select exists (
                 (select {cols} from incoming except all select * from existing)
                 union all
                 (select * from existing except all select {cols} from incoming)
             )
-        """, (month, month))
+        """, (filename,))
         if not cur.fetchone()[0]:
-            print(f"Already loaded {month}, skipping identical file")
+            LOG.info("Skipping identical source file %s", filename)
             return
         if not replace_month:
-            raise ValueError("Changed month requires replace_month=true and a complete replacement file")
-        cur.execute(f"delete from {TBL_LISTINGS} where {period}", (month, month))
-    cur.execute(f"insert into {TBL_LISTINGS} ({cols}) select {cols} from incoming")
+            raise ValueError("Changed file requires replace_month=true and a complete replacement")
+        cur.execute(f"delete from {TBL_LISTINGS} where source_file = %s", (filename,))
+
+    cur.execute(f"insert into {TBL_LISTINGS} ({cols}, source_file, source_month) "
+                f"select {cols}, %s, %s from incoming", (filename, month))
     if cur.rowcount != total:
         raise RuntimeError("Listing row count mismatch")
+    LOG.info("Staged %s: %d rows, %d matching the file month", filename, total, matching)
 
 
 def _load_month(pg, csv_path, month, replace_month):
+    # COPY maps by position. Refuse reordered or missing columns before changing Bronze.
+    with open(csv_path, encoding="utf-8-sig", newline="") as source:
+        header = next(csv.reader(source), [])
+        if [value.strip().lower() for value in header] != COLS_LISTINGS:
+            raise ValueError("Unexpected listing CSV columns or column order")
+
     with closing(pg.get_conn()) as conn:
         conn.autocommit = False
         try:
             with conn.cursor() as cur, open(csv_path, "rb") as stream:
-                cur.execute("create temporary table incoming (like bronze.airbnb_listings_raw) on commit drop")
-                sql = f"copy incoming ({', '.join(COLS_LISTINGS)}) from stdin with (format csv, header true)"
+                cols = ", ".join(COLS_LISTINGS)
+                cur.execute(f"create temporary table incoming on commit drop as "
+                            f"select {cols} from {TBL_LISTINGS} with no data")
+                sql = f"copy incoming ({cols}) from stdin with (format csv, header true)"
                 if hasattr(cur, "copy_expert"):
                     cur.copy_expert(sql, stream)
                 else:
@@ -208,7 +238,7 @@ with DAG(
             default="05_2020.csv",
             type="string",
             description="CSV under the configured listings prefix (e.g. 05_2020.csv)",
-            pattern=r"^(0[1-9]|1[0-2])_\d{4}\.csv$",
+            pattern=FILE_PATTERN,
         ),
     },
     render_template_as_native_obj=True,
@@ -232,14 +262,13 @@ with DAG(
 
     def _validate_params(**context):
         lf = (context.get("params") or {}).get("listings_file")
-        if not lf:
-            raise ValueError("Provide 'listings_file' (e.g. 05_2020.csv) in the Trigger DAG form.")
+        _file_month(lf)
         context["ti"].xcom_push(key="listings_file", value=lf)
     validate_conf = PythonOperator(task_id="validate_conf", python_callable=_validate_params)
 
     def _load_airbnb_dynamic(**context):
-        lf = context["ti"].xcom_pull(key="listings_file")
-        month = datetime.strptime(lf, "%m_%Y.csv").date()
+        lf = context["ti"].xcom_pull(task_ids="validate_conf", key="listings_file")
+        month = _file_month(lf)
         with _download_csv(f"listings/{lf}") as csv_path:
             _load_month(_postgres(), csv_path, month, context["params"]["replace_month"])
 

@@ -7,7 +7,7 @@ airbnb_postgres:
       port: "{{ env_var('DBT_PORT', '5432') | int }}"
       user: "{{ env_var('DBT_USER') }}"
       password: "{{ env_var('DBT_ENV_SECRET_PASSWORD') }}"
-      dbname: airbnb_dw
+      dbname: "{{ env_var('DBT_DATABASE', 'airbnb_dw') }}"
       schema: dbt_dev
       threads: 2
       sslmode: "{{ env_var('DBT_SSLMODE', 'require') }}"
