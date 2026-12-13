@@ -1,7 +1,7 @@
 --Create new schema
 CREATE SCHEMA IF NOT EXISTS bronze;
 
- 
+
 -- Airbnb listings raw data
 DROP TABLE IF EXISTS bronze.airbnb_listings_raw;
 CREATE TABLE bronze.airbnb_listings_raw (
@@ -27,12 +27,17 @@ CREATE TABLE bronze.airbnb_listings_raw (
     review_scores_checkin TEXT,
     review_scores_communication TEXT,
     review_scores_value TEXT,
+    source_file TEXT NOT NULL,
+    source_month DATE NOT NULL CHECK (extract(day from source_month) = 1),
+    CHECK (source_file = to_char(source_month, 'MM_YYYY') || '.csv'),
     ingested_at TIMESTAMP DEFAULT NOW()
 );
 
+CREATE INDEX listings_source_file_idx ON bronze.airbnb_listings_raw (source_file);
+
 -- Census G01
 DROP TABLE IF EXISTS bronze.census_g01_raw;
-CREATE TABLE bronze.census_g01_raw ( 
+CREATE TABLE bronze.census_g01_raw (
     lga_code_2016 TEXT,
     tot_p_m TEXT,
     tot_p_f TEXT,

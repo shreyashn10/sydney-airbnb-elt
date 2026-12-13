@@ -37,8 +37,6 @@ clean-targets:         # directories to be removed by `dbt clean`
 
 models:
   airbnb_dw:
-    bronze:
-      +enabled: false
     silver:
       +materialized: table
       +schema: silver

@@ -1,72 +1,18 @@
 {{ config(materialized='view', schema='gold') }}
 
--- 1) Latest snapshot per listing *within the month* for status fields
-with ls_month as (
-  select *
-  from (
-    select
-      listing_id,
-      date_trunc('month', coalesce(scraped_date, dbt_valid_from::date))::date as month_start,
-      has_availability,
-      availability_30,
-      row_number() over (
-        partition by listing_id,
-                     date_trunc('month', coalesce(scraped_date, dbt_valid_from::date))::date
-        order by coalesce(scraped_ts, dbt_valid_from) desc
-      ) as rn
-    from {{ ref('listing_snapshot') }}
-  ) s
-  where rn = 1
+with f as (
+  select f.*, l.listing_neighbourhood
+  from {{ ref('listing_month_with_host') }} f
+  join {{ ref('dim_listing') }} l on l.listing_sk = f.listing_sk
 ),
-
--- 2) latest silver record per listing within the month
-ratings_month as (
-  select *
-  from (
-    select
-      listing_id,
-      date_trunc('month', scraped_date)::date as month_start,
-      review_scores_rating,
-      row_number() over (
-        partition by listing_id, date_trunc('month', scraped_date)::date
-        order by scraped_date desc, scrape_id desc
-      ) as rn
-    from {{ ref('airbnb_listings_clean') }}
-  ) r
-  where rn = 1
-),
-
--- 3) Bring listing attributes (neighbourhood) from dim_listing
-dl as (
-  select listing_id, listing_neighbourhood
-  from {{ ref('dim_listing') }}
-),
-
--- 4) Join to fact + enrich
-f as (
-  select
-    f.listing_id,
-    f.month_start,
-    f.price,
-    dl.listing_neighbourhood,
-    lm.has_availability,
-    lm.availability_30,
-    rm.review_scores_rating
-  from {{ ref('fact_listings_monthly') }} f
-  join dl on dl.listing_id = f.listing_id
-  left join ls_month lm
-    on lm.listing_id = f.listing_id
-   and lm.month_start = f.month_start           -- SCD alignment by month
-  left join ratings_month rm
-    on rm.listing_id = f.listing_id
-   and rm.month_start = f.month_start
-)
-
--- 5) Aggregate to neighbourhood/month
+monthly as (
 select
   listing_neighbourhood,
   month_start,
 
+  count(distinct host_id) as distinct_hosts,
+  round(100.0 * count(distinct host_id) filter (where host_is_superhost is true)
+        / nullif(count(distinct host_id), 0), 2) as superhost_rate_pct,
   count(*)::int                                           as total_listings,
   count(*) filter (where coalesce(has_availability,false))::int as active_listings,
   count(*) filter (where not coalesce(has_availability,false))::int as inactive_listings,
@@ -83,9 +29,27 @@ select
 
   avg(review_scores_rating) filter (where coalesce(has_availability,false)) as avg_rating_active,
 
-  sum( greatest(0, 30 - coalesce(availability_30,0)) ) filter (where coalesce(has_availability,false))    as total_stays,
+  sum( estimated_nights ) filter (where coalesce(has_availability,false))    as total_stays,
 
-  avg( greatest(0, 30 - coalesce(availability_30,0)) * price )  filter (where coalesce(has_availability,false))::numeric(14,2) as avg_est_revenue_per_active_listing
+  avg( estimated_nights * price )  filter (where coalesce(has_availability,false))::numeric(14,2) as avg_est_revenue_per_active_listing
 from f
 group by 1,2
-order by 1,2
+), previous as (
+  select monthly.*, lag(month_start) over w as prior_month,
+         lag(active_listings) over w as prior_active,
+         lag(inactive_listings) over w as prior_inactive
+  from monthly
+  window w as (partition by listing_neighbourhood order by month_start)
+)
+select listing_neighbourhood, month_start, total_listings, active_listings,
+       inactive_listings, active_listing_rate_pct, min_price_active, max_price_active,
+       median_price_active, avg_price_active, avg_rating_active, total_stays,
+       avg_est_revenue_per_active_listing, distinct_hosts, superhost_rate_pct,
+       case when prior_month = month_start - interval '1 month'
+            then round(100.0 * (active_listings - prior_active) / nullif(prior_active, 0), 2)
+       end as pct_change_active_listings,
+       case when prior_month = month_start - interval '1 month'
+            then round(100.0 * (inactive_listings - prior_inactive) / nullif(prior_inactive, 0), 2)
+       end as pct_change_inactive_listings
+from previous
+order by listing_neighbourhood, month_start

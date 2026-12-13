@@ -1,73 +1,51 @@
 {{ config(
   materialized='incremental',
   schema='silver',
-  unique_key=['listing_id','scraped_date'],
-  incremental_strategy='merge',
-  on_schema_change='sync_all_columns'
+  unique_key='scraped_month',
+  incremental_strategy='delete+insert',
+  on_schema_change='fail'
 ) }}
 
--- 0) Bring in all bronze rows with a derived scraped_month
+-- Month is the replacement partition. Observation identity remains listing + date.
 with bronze_all as (
-  select
-    *,
-    date_trunc('month', to_date(scraped_date, 'YYYY-MM-DD')) as scraped_month
-  from {{ source('bronze', 'airbnb_listings_raw') }}
-  where host_name is not null
-    and host_since is not null
+  select *, date_trunc('month', scraped_date::date)::date as scraped_month
+  from {{ ref('listing_validation') }}
+  where rejection_reason is null
 ),
-
--- 1) Which months are already present in Silver?
-silver_months as (
+batches as (
+  select scraped_month, max(ingested_at) as batch_ts,
+         count(distinct (listing_key, scraped_date::date)) as expected_rows
+  from bronze_all
+  group by scraped_month
+),
+{% if is_incremental() %}
+processed as (
+  select scraped_month, max(batch_ts) as batch_ts, count(*) as actual_rows
+  from {{ this }} group by scraped_month
+),
+{% endif %}
+pending as (
+  select b.scraped_month, b.batch_ts
+  from batches b
   {% if is_incremental() %}
-    select distinct date_trunc('month', scraped_date) as scraped_month
-    from {{ this }}
-  {% else %}
-    -- On the very first run, Silver is empty
-    select null::date as scraped_month limit 0
+  left join processed p using (scraped_month)
+  where p.scraped_month is null or p.batch_ts is distinct from b.batch_ts
+     or p.actual_rows <> b.expected_rows
+  order by b.scraped_month
+  limit 1
   {% endif %}
 ),
-
--- 2) Count rows per month in Bronze
-bronze_month_counts as (
-  select scraped_month, count(*) as n
-  from bronze_all
-  group by 1
-),
-
--- 3) Months pending = Bronze months not yet in Silver
-pending_months as (
-  select b.scraped_month, b.n
-  from bronze_month_counts b
-  left join silver_months s
-    on s.scraped_month = b.scraped_month
-  where s.scraped_month is null
-),
-
--- 4) Choose the winner:
---    If there are pending months, pick the one with the highest count (tie → latest).
---    If no pending months, yield no winner -> model becomes a no-op (no new rows).
-winner_month as (
-  select scraped_month
-  from pending_months
-  order by n desc, scraped_month desc
-  limit 1
-),
-
--- 5) Keep only rows for the winner month
 filtered as (
-  select *
-  from bronze_all
-  where scraped_month = (select scraped_month from winner_month)
+  select b.*, p.batch_ts from bronze_all b join pending p using (scraped_month)
 ),
-
--- 6) Your existing typing/cleaning on the filtered dataset
 typed as (
   select
-      listing_id::bigint                               as listing_id,
-      scrape_id::bigint                                as scrape_id,
-      to_date(scraped_date, 'YYYY-MM-DD')              as scraped_date,
+      scraped_month, batch_ts,
+      listing_key                               as listing_id,
+      {{ safe_number('scrape_id', 'bigint', 9223372036854775807) }}                                as scrape_id,
+      scraped_date::date              as scraped_date,
 
-      host_id::bigint                                  as host_id,
+      host_key                                  as host_id,
       nullif(trim(host_name), '')                      as host_name,
       host_since,
 
@@ -81,24 +59,24 @@ typed as (
 
       lower(trim(property_type))                       as property_type,
       lower(trim(room_type))                           as room_type,
-      nullif(accommodates, '')::int                    as accommodates,
+      {{ safe_number('accommodates') }}                    as accommodates,
 
-      replace(replace(replace(price, '$', ''), ',', ''), ' ', '')::numeric(12,2) as price,
+      valid_price as price,
 
       case lower(trim(has_availability))
         when 't' then true when 'true' then true
         when 'y' then true when 'yes' then true
         when '1' then true else false end             as has_availability,
 
-      nullif(availability_30, '')::int                 as availability_30,
-      nullif(number_of_reviews, '')::int               as number_of_reviews,
+      valid_availability                 as availability_30,
+      {{ safe_number('number_of_reviews') }}               as number_of_reviews,
 
-      nullif(review_scores_rating, '')::numeric(5,2)          as review_scores_rating,
-      nullif(review_scores_accuracy, '')::numeric(5,2)        as review_scores_accuracy,
-      nullif(review_scores_cleanliness, '')::numeric(5,2)     as review_scores_cleanliness,
-      nullif(review_scores_checkin, '')::numeric(5,2)         as review_scores_checkin,
-      nullif(review_scores_communication, '')::numeric(5,2)   as review_scores_communication,
-      nullif(review_scores_value, '')::numeric(5,2)           as review_scores_value
+      {{ safe_number('review_scores_rating', 'numeric(5,2)', '999.99') }}          as review_scores_rating,
+      {{ safe_number('review_scores_accuracy', 'numeric(5,2)', '999.99') }}        as review_scores_accuracy,
+      {{ safe_number('review_scores_cleanliness', 'numeric(5,2)', '999.99') }}     as review_scores_cleanliness,
+      {{ safe_number('review_scores_checkin', 'numeric(5,2)', '999.99') }}         as review_scores_checkin,
+      {{ safe_number('review_scores_communication', 'numeric(5,2)', '999.99') }}   as review_scores_communication,
+      {{ safe_number('review_scores_value', 'numeric(5,2)', '999.99') }}           as review_scores_value
   from filtered
 ),
 
@@ -113,12 +91,15 @@ ranked as (
         (listing_neighbourhood is null),
         (accommodates is null),
         (price is null),
-        listing_id asc
+        (availability_30 is null),
+        scrape_id desc nulls last,
+        to_jsonb(t)::text
     ) as rn
   from typed t
 )
 
 select
+  scraped_month, batch_ts,
   listing_id,
   scrape_id,
   scraped_date,

@@ -3,7 +3,7 @@ version: 2
 sources:
   - name: bronze
     schema: bronze
-    database: airbnb_dw
+    database: "{{ target.database }}"
     description: "Raw data loaded from GCS into Cloud SQL via Airflow"
 
     tables:

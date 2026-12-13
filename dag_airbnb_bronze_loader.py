@@ -1,36 +1,39 @@
-# dag_airbnb_bronze_loader.py
-# Manual & static loaders for Bronze (Postgres) from GCS
-# Tasks: load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, load_airbnb_dynamic
+"""Load reference CSVs and complete monthly source files into Bronze.
 
+The filename owns the batch. Scrape dates are observations, never deletion keys.
+Silver quarantines observations outside their source month.
+"""
 from __future__ import annotations
-from datetime import datetime
-from tempfile import NamedTemporaryFile
-import csv  # <-- added
+from datetime import date, datetime
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import csv
+import logging
+import os
+import re
 
 from airflow import DAG
 from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
-from airflow.utils.trigger_rule import TriggerRule
 
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 
-# ----------------------------
-# Adjust if your environment differs
-# ----------------------------
-GCP_CONN_ID = "google_cloud_default"
-POSTGRES_CONN_ID = "postgres_airbnb"
+# Resolve settings on the worker so the scheduler can parse the DAG without secrets.
+def _setting(name, default=""):
+    value = os.environ.get("AIRBNB_" + name, default).strip()
+    if not value:
+        raise ValueError(f"Set AIRBNB_{name} in the worker environment")
+    return value
 
-GCS_BUCKET = "your-gcs-bucket-name"
 
-# Static reference file paths in the bucket
-G01_PATH = "data/raw/Census_LGA/2016Census_G01_NSW_LGA.csv"
-G02_PATH = "data/raw/Census_LGA/2016Census_G02_NSW_LGA.csv"
-LGA_CODE_PATH   = "data/raw/NSW_LGA/NSW_LGA_CODE.csv"
-LGA_SUBURB_PATH = "data/raw/NSW_LGA/NSW_LGA_SUBURB.csv"
+def _postgres():
+    return PostgresHook(postgres_conn_id=_setting("POSTGRES_CONN_ID", "postgres_airbnb"))
 
-# Dynamic listings (manual param) prefix
-LISTINGS_PREFIX = "data/raw/listings"
+
+LOG = logging.getLogger(__name__)
+FILE_PATTERN = r"^(0[1-9]|1[0-2])_[0-9]{4}\.csv$"
 
 # Bronze tables
 TBL_G01 = "bronze.census_g01_raw"
@@ -41,7 +44,6 @@ TBL_LISTINGS   = "bronze.airbnb_listings_raw"
 
 # Column lists for small mapping tables (census tables will be fetched dynamically)
 COLS_LGA_CODE   = ["lga_code", "lga_name"]
-COLS_LGA_SUBURB = ["lga_name", "suburb_name"]
 
 # Listings column list (exclude ingested_at which has a default)
 COLS_LISTINGS = [
@@ -52,18 +54,23 @@ COLS_LISTINGS = [
     "review_scores_communication","review_scores_value",
 ]
 
-DEFAULT_ARGS = dict(owner="Shreyash", depends_on_past=False, retries=2)
+DEFAULT_ARGS = dict(owner=os.getenv("AIRBNB_DAG_OWNER", "airflow"), depends_on_past=False, retries=2)
 
 # ---------- helpers ----------
 
-def _download_from_gcs_to_temp(bucket: str, object_path: str, gcp_conn_id: str) -> str:
-    gcs = GCSHook(gcp_conn_id)
-    tmp = NamedTemporaryFile(suffix=".csv", delete=False)
-    gcs.download(bucket_name=bucket, object_name=object_path, filename=tmp.name)
-    return tmp.name
+@contextmanager
+def _download_csv(relative_path):
+    bucket = _setting("GCS_BUCKET")
+    if "/" in bucket or bucket == "your-gcs-bucket-name":
+        raise ValueError("AIRBNB_GCS_BUCKET must be a bare bucket name")
+    prefix = os.getenv("AIRBNB_RAW_PREFIX", "data/raw").strip().strip("/")
+    key = "/".join(part for part in (prefix, relative_path) if part)
+    hook = GCSHook(gcp_conn_id=_setting("GCP_CONN_ID", "google_cloud_default"))
+    with TemporaryDirectory(prefix="airbnb-") as directory:
+        path = Path(directory) / "source.csv"
+        hook.download(bucket_name=bucket, object_name=key, filename=str(path))
+        yield path
 
-def _truncate_table(pg: PostgresHook, table: str):
-    pg.run(f"TRUNCATE TABLE {table};")
 
 def _get_cols_excluding_ingested(pg: PostgresHook, schema: str, table: str) -> list[str]:
     sql = """
@@ -84,41 +91,136 @@ def _copy_csv_into_table(pg: PostgresHook, csv_path: str, table: str, columns: l
     """
     pg.copy_expert(sql=copy_sql, filename=csv_path)
 
-# --- small cleaner JUST for NSW_LGA_SUBURB.csv (trailing commas issue) ---
-def _copy_first_two_cols_cleaned(pg: PostgresHook, bucket: str, object_path: str, gcp_conn_id: str, table: str):
-    """Download CSV, keep only first 2 columns (lga_name, suburb_name), then COPY."""
-    gcs = GCSHook(gcp_conn_id)
-    orig = NamedTemporaryFile(suffix=".csv", delete=False)
-    gcs.download(bucket_name=bucket, object_name=object_path, filename=orig.name)
-
-    cleaned = NamedTemporaryFile(suffix=".csv", delete=False, mode="w", newline="", encoding="utf-8")
-    writer = csv.writer(cleaned, quoting=csv.QUOTE_MINIMAL)
-    writer.writerow(["lga_name", "suburb_name"])  # header expected by table
-
-    with open(orig.name, mode="r", encoding="utf-8", newline="") as f_in:
-        reader = csv.reader(f_in)
-        # skip original header if present
-        try:
-            next(reader)
-        except StopIteration:
-            pass
+def _clean_suburbs(source):
+    cleaned = source.with_name("suburbs.csv")
+    with source.open(encoding="utf-8", newline="") as raw, cleaned.open(
+        "w", newline="", encoding="utf-8"
+    ) as output:
+        reader = csv.reader(raw)
+        next(reader, None)
+        writer = csv.writer(output)
+        writer.writerow(["lga_name", "suburb_name"])
         for row in reader:
-            c1 = (row[0] if len(row) > 0 else "").strip()
-            c2 = (row[1] if len(row) > 1 else "").strip()
-            if c1 and c2:  # keep only valid pairs
-                writer.writerow([c1, c2])
+            if len(row) >= 2 and row[0].strip() and row[1].strip():
+                writer.writerow([row[0].strip(), row[1].strip()])
+    return cleaned
 
-    cleaned.flush()
 
-    copy_sql = """
-        COPY bronze.nsw_lga_suburb_raw (lga_name, suburb_name)
-        FROM STDIN WITH (FORMAT csv, HEADER true, QUOTE '"', ESCAPE '"')
-    """
-    pg.copy_expert(sql=copy_sql, filename=cleaned.name)
+def _load_reference(table, relative_path):
+    pg = _postgres()
+    if _table_has_rows(pg, table):
+        print(f"[SKIP] {table} already populated")
+        return
+    with _download_csv(relative_path) as source:
+        if table == TBL_LGA_SUBURB:
+            source = _clean_suburbs(source)
+            columns = ["lga_name", "suburb_name"]
+        elif table == TBL_LGA_CODE:
+            columns = COLS_LGA_CODE
+        else:
+            columns = _get_cols_excluding_ingested(pg, *table.split("."))
+        _copy_csv_into_table(pg, str(source), table, columns)
+
 
 # quick row-exists check
 def _table_has_rows(pg: PostgresHook, table: str) -> bool:
     return bool(pg.get_first(f"select exists (select 1 from {table} limit 1)")[0])
+
+FIRST_MONTH = date(2020, 5, 1)
+
+
+def _check_sequence(month, loaded):
+    """Allow replays and gap repairs, but never skip an earlier missing month."""
+    expected = FIRST_MONTH
+    while expected in loaded:
+        expected = date(expected.year + int(expected.month == 12), expected.month % 12 + 1, 1)
+    if month < FIRST_MONTH or month > expected:
+        raise ValueError(f"Load {expected:%m_%Y} next or correct an earlier loaded month")
+
+
+def _file_month(filename):
+    if not isinstance(filename, str) or not re.fullmatch(FILE_PATTERN, filename):
+        raise ValueError("Expected a filename such as 07_2020.csv")
+    return datetime.strptime(filename, "%m_%Y.csv").date()
+
+
+def _publish_month(cur, month, replace_month):
+    """Publish a complete staged file under a serialised source-month lock."""
+    filename = month.strftime("%m_%Y.csv")
+    cur.execute("""
+        select count(*) as total_rows,
+               count(*) filter (where date_trunc('month', scraped_date::date)::date = %s) as matching_rows,
+               count(*) filter (where date_trunc('month', scraped_date::date)::date = %s
+                   and nullif(trim(host_name), '') is not null
+                   and nullif(trim(host_since), '') is not null
+                   and listing_id is not null and host_id is not null) as eligible_rows
+        from incoming
+    """, (month, month))
+    total, matching, eligible = cur.fetchone()
+    if not eligible:
+        raise ValueError(f"{filename} has no usable rows in its declared month")
+    if matching != total:
+        LOG.warning("%s: preserving %d of %d rows outside the source month for Silver review",
+                    filename, total - matching, total)
+
+    cur.execute("lock table bronze.airbnb_listings_raw in share row exclusive mode")
+    cur.execute("select distinct source_month from bronze.airbnb_listings_raw")
+    loaded = {row[0] for row in cur.fetchall()}
+    if None in loaded:
+        raise ValueError("Legacy Bronze rows lack source metadata. Reload from original files.")
+    _check_sequence(month, loaded)
+    cols = ", ".join(COLS_LISTINGS)
+    if month in loaded:
+        # Match duplicate counts as well as values, ignoring row order and ingestion time.
+        cur.execute(f"""
+            with existing as (select {cols} from {TBL_LISTINGS} where source_file = %s)
+            select exists (
+                (select {cols} from incoming except all select * from existing)
+                union all
+                (select * from existing except all select {cols} from incoming)
+            )
+        """, (filename,))
+        if not cur.fetchone()[0]:
+            LOG.info("Skipping identical source file %s", filename)
+            return
+        if not replace_month:
+            raise ValueError("Changed file requires replace_month=true and a complete replacement")
+        cur.execute(f"delete from {TBL_LISTINGS} where source_file = %s", (filename,))
+
+    cur.execute(f"insert into {TBL_LISTINGS} ({cols}, source_file, source_month) "
+                f"select {cols}, %s, %s from incoming", (filename, month))
+    if cur.rowcount != total:
+        raise RuntimeError("Listing row count mismatch")
+    LOG.info("Staged %s: %d rows, %d matching the file month", filename, total, matching)
+
+
+def _load_month(pg, csv_path, month, replace_month):
+    # COPY maps by position. Refuse reordered or missing columns before changing Bronze.
+    with open(csv_path, encoding="utf-8-sig", newline="") as source:
+        header = next(csv.reader(source), [])
+        if [value.strip().lower() for value in header] != COLS_LISTINGS:
+            raise ValueError("Unexpected listing CSV columns or column order")
+
+    with closing(pg.get_conn()) as conn:
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur, open(csv_path, "rb") as stream:
+                cols = ", ".join(COLS_LISTINGS)
+                cur.execute(f"create temporary table incoming on commit drop as "
+                            f"select {cols} from {TBL_LISTINGS} with no data")
+                sql = f"copy incoming ({cols}) from stdin with (format csv, header true)"
+                if hasattr(cur, "copy_expert"):
+                    cur.copy_expert(sql, stream)
+                else:
+                    with cur.copy(sql) as copy:
+                        while chunk := stream.read(65536):
+                            copy.write(chunk)
+                _publish_month(cur, month, replace_month)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
 
 # ---------- DAG ----------
 
@@ -128,13 +230,15 @@ with DAG(
     start_date=datetime(2024, 1, 1),
     schedule_interval=None,
     catchup=False,
+    max_active_runs=1,
     default_args=DEFAULT_ARGS,
     params={
+        "replace_month": Param(default=False, type="boolean"),
         "listings_file": Param(
             default="05_2020.csv",
             type="string",
-            description="CSV in gs://.../data/raw/listings/ (e.g. 05_2020.csv)",
-            pattern=r"^\d{2}_\d{4}\.csv$",
+            description="CSV under the configured listings prefix (e.g. 05_2020.csv)",
+            pattern=FILE_PATTERN,
         ),
     },
     render_template_as_native_obj=True,
@@ -143,80 +247,37 @@ with DAG(
 
     # --------------- Static loads ---------------
 
-    def _load_census_g01():
-        pg = PostgresHook(POSTGRES_CONN_ID)
-        # Skip if already populated
-        if _table_has_rows(pg, TBL_G01):
-            print(f"[SKIP] {TBL_G01} already has rows; not reloading static G01.")
-            return
-        csv_path = _download_from_gcs_to_temp(GCS_BUCKET, G01_PATH, GCP_CONN_ID)
-        _truncate_table(pg, TBL_G01)
-        cols = _get_cols_excluding_ingested(pg, "bronze", "census_g01_raw")
-        _copy_csv_into_table(pg, csv_path, TBL_G01, cols)
-    load_census_g01 = PythonOperator(task_id="load_census_g01", python_callable=_load_census_g01)
-
-    def _load_census_g02():
-        pg = PostgresHook(POSTGRES_CONN_ID)
-        # Skip if already populated
-        if _table_has_rows(pg, TBL_G02):
-            print(f"[SKIP] {TBL_G02} already has rows; not reloading static G02.")
-            return
-        csv_path = _download_from_gcs_to_temp(GCS_BUCKET, G02_PATH, GCP_CONN_ID)
-        _truncate_table(pg, TBL_G02)
-        cols = _get_cols_excluding_ingested(pg, "bronze", "census_g02_raw")
-        _copy_csv_into_table(pg, csv_path, TBL_G02, cols)
-    load_census_g02 = PythonOperator(task_id="load_census_g02", python_callable=_load_census_g02)
-
-    def _load_mapping_code():
-        pg = PostgresHook(POSTGRES_CONN_ID)
-        # Skip if already populated
-        if _table_has_rows(pg, TBL_LGA_CODE):
-            print(f"[SKIP] {TBL_LGA_CODE} already has rows; not reloading NSW_LGA_CODE.")
-            return
-        csv_path = _download_from_gcs_to_temp(GCS_BUCKET, LGA_CODE_PATH, GCP_CONN_ID)
-        _truncate_table(pg, TBL_LGA_CODE)
-        _copy_csv_into_table(pg, csv_path, TBL_LGA_CODE, COLS_LGA_CODE)
-    load_mapping_code = PythonOperator(task_id="load_mapping_code", python_callable=_load_mapping_code)
-
-    def _load_mapping_suburb():
-        pg = PostgresHook(POSTGRES_CONN_ID)
-        # Skip if already populated
-        if _table_has_rows(pg, TBL_LGA_SUBURB):
-            print(f"[SKIP] {TBL_LGA_SUBURB} already has rows; not reloading NSW_LGA_SUBURB.")
-            return
-        _truncate_table(pg, TBL_LGA_SUBURB)
-        # Use cleaner for this specific file (it has many trailing commas)
-        _copy_first_two_cols_cleaned(
-            pg=pg,
-            bucket=GCS_BUCKET,
-            object_path=LGA_SUBURB_PATH,
-            gcp_conn_id=GCP_CONN_ID,
-            table=TBL_LGA_SUBURB,
-        )
-    load_mapping_suburb = PythonOperator(task_id="load_mapping_suburb", python_callable=_load_mapping_suburb)
+    reference_tasks = [
+        PythonOperator(task_id=task_id, python_callable=_load_reference,
+                       op_args=[table, relative_path])
+        for task_id, table, relative_path in [
+            ("load_census_g01", TBL_G01, "Census_LGA/2016Census_G01_NSW_LGA.csv"),
+            ("load_census_g02", TBL_G02, "Census_LGA/2016Census_G02_NSW_LGA.csv"),
+            ("load_mapping_code", TBL_LGA_CODE, "NSW_LGA/NSW_LGA_CODE.csv"),
+            ("load_mapping_suburb", TBL_LGA_SUBURB, "NSW_LGA/NSW_LGA_SUBURB.csv"),
+        ]
+    ]
 
     # --------------- Dynamic listings (manual param) ---------------
 
     def _validate_params(**context):
         lf = (context.get("params") or {}).get("listings_file")
-        if not lf:
-            raise ValueError("Provide 'listings_file' (e.g. 05_2020.csv) in the Trigger DAG form.")
+        _file_month(lf)
         context["ti"].xcom_push(key="listings_file", value=lf)
     validate_conf = PythonOperator(task_id="validate_conf", python_callable=_validate_params)
 
     def _load_airbnb_dynamic(**context):
-        lf = context["ti"].xcom_pull(key="listings_file")
-        object_path = f"{LISTINGS_PREFIX}/{lf}"
-        pg = PostgresHook(POSTGRES_CONN_ID)
-        csv_path = _download_from_gcs_to_temp(GCS_BUCKET, object_path, GCP_CONN_ID)
-        # Append (no truncate)
-        _copy_csv_into_table(pg, csv_path, TBL_LISTINGS, COLS_LISTINGS)
+        lf = context["ti"].xcom_pull(task_ids="validate_conf", key="listings_file")
+        month = _file_month(lf)
+        with _download_csv(f"listings/{lf}") as csv_path:
+            _load_month(_postgres(), csv_path, month, context["params"]["replace_month"])
+
     load_airbnb_dynamic = PythonOperator(task_id="load_airbnb_dynamic", python_callable=_load_airbnb_dynamic)
 
     # --------------- Simple end-of-run counts ---------------
 
     def _rowcount_logs():
-        pg = PostgresHook(POSTGRES_CONN_ID)
+        pg = _postgres()
         for label, sql in [
             ("airbnb_listings_raw", "select count(*) from bronze.airbnb_listings_raw"),
             ("census_g01_raw",     "select count(*) from bronze.census_g01_raw"),
@@ -226,13 +287,13 @@ with DAG(
         ]:
             cnt = pg.get_first(sql)[0]
             print(f"[ROWCOUNT] {label}: {cnt}")
+            if not cnt:
+                raise ValueError(f"Empty Bronze table: {label}")
     rowcount_logs = PythonOperator(
         task_id="rowcount_logs",
         python_callable=_rowcount_logs,
-        trigger_rule=TriggerRule.ALL_DONE,
+        trigger_rule="all_success",
     )
 
-    # No hard dependencies between the five loaders; you can run any/all.
-    [load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, validate_conf]
     validate_conf >> load_airbnb_dynamic
-    [load_mapping_code, load_mapping_suburb, load_census_g01, load_census_g02, load_airbnb_dynamic] >> rowcount_logs
+    [*reference_tasks, load_airbnb_dynamic] >> rowcount_logs
